@@ -3,10 +3,9 @@ package jp.nuits.echomuse.customwake
 import kotlinx.coroutines.CompletableDeferred
 import kotlin.math.roundToInt
 
-const val ENROLL_POSITIVE_STEPS = 45 // 3.6s at 80ms/step
-const val ENROLL_NEGATIVE_STEPS = 50 // 4.0s at 80ms/step
-const val ENROLL_SETTLE_MS = 220L
-const val WAKE_TEST_STEPS = 38 // ~3.04s at 80ms/step
+internal const val ENROLL_POSITIVE_STEPS = 45 // 3.6s at 80ms/step
+internal const val ENROLL_NEGATIVE_STEPS = 50 // 4.0s at 80ms/step
+internal const val ENROLL_SETTLE_MS = 220L
 
 class UtteranceNotDetectedException(message: String = "Expected one clear utterance") :
     IllegalArgumentException(message)
@@ -27,7 +26,7 @@ internal class RawCaptureOutput(
  * Positive mode temporarily holds 16 kHz PCM in memory just long enough to slice the utterance
  * for [WaveformAugmenter] and immediately zeroes the buffer; negative mode stores only features.
  */
-class CaptureRequest internal constructor(
+internal class CaptureRequest(
     val negative: Boolean,
     val totalSteps: Int = if (negative) ENROLL_NEGATIVE_STEPS else ENROLL_POSITIVE_STEPS,
     val startedAtElapsedMs: Long = 0L,

@@ -5,7 +5,7 @@ package jp.nuits.echomuse.customwake
  * 5 close-range wake-word takes -> 5s step-back countdown -> 3 far-field wake-word takes ->
  * 3s transition countdown -> 2 everyday non-wake-word speech takes (4s each).
  */
-internal sealed class GuidedStep {
+sealed class GuidedStep {
     data class Countdown(
         val kind: CountdownKind,
         val seconds: Int,
@@ -27,12 +27,12 @@ internal sealed class GuidedStep {
     ) : GuidedStep()
 }
 
-internal enum class CountdownKind {
+enum class CountdownKind {
     MOVE_FAR,
     SWITCH_TO_TALK,
 }
 
-internal object GuidedEnrollment {
+object GuidedEnrollment {
     const val MOVE_FAR_SECONDS = 5
     const val SWITCH_TALK_SECONDS = 3
     const val MAX_AUTO_RETRIES_PER_STEP = 2
@@ -44,6 +44,8 @@ internal object GuidedEnrollment {
         val remTalk = (GUIDED_TALK_CLIPS - speaker.talkClips.size).coerceAtLeast(0)
         return remNear + remFar + remTalk
     }
+
+    fun remainingGuidedClips(draft: SpeakerDraft): Int = remainingGuidedClips(draft.asSpeaker())
 
     fun buildPlan(speaker: Speaker): List<GuidedStep> {
         val steps = ArrayList<GuidedStep>(12)
@@ -70,4 +72,6 @@ internal object GuidedEnrollment {
         }
         return steps
     }
+
+    fun buildPlan(draft: SpeakerDraft): List<GuidedStep> = buildPlan(draft.asSpeaker())
 }

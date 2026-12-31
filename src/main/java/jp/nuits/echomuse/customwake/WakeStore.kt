@@ -52,10 +52,55 @@ private fun JSONArray.strings() = List(length()) { getString(it) }
 
 private fun numbered(number: Int, name: String) = "#${number.toString().padStart(2, '0')} · $name"
 
+/** One captured wake-word utterance (base features plus in-memory waveform-augmented feature variants). */
 data class EnrolledUtterance(
     val primaryClip: String,
     val augmentedClips: List<String> = emptyList(),
 )
+
+/**
+ * In-memory draft buffer for a single speaker's enrollment clips.
+ * Keeps incomplete recordings strictly in RAM until committed atomically via [WakeEngine],
+ * so cancelling mid-enrollment never modifies or erases existing persisted profiles.
+ */
+data class SpeakerDraft(
+    val alias: String = "",
+    val clips: List<String> = emptyList(),
+    val augmentedClips: List<List<String>> = emptyList(),
+    val talkClips: List<String> = emptyList(),
+) {
+    val hasAnyClips: Boolean get() = clips.isNotEmpty() || talkClips.isNotEmpty()
+
+    fun appendUtterance(utterance: EnrolledUtterance): SpeakerDraft {
+        val alignedAugmented = List(clips.size) { idx -> augmentedClips.getOrNull(idx).orEmpty() } +
+            listOf(utterance.augmentedClips)
+        return copy(
+            clips = clips + utterance.primaryClip,
+            augmentedClips = alignedAugmented,
+        )
+    }
+
+    fun dropLastClip(): SpeakerDraft {
+        if (clips.isEmpty()) return this
+        val nextSize = clips.size - 1
+        return copy(
+            clips = clips.take(nextSize),
+            augmentedClips = augmentedClips.take(nextSize),
+        )
+    }
+
+    fun appendTalkClip(clip: String): SpeakerDraft = copy(talkClips = talkClips + clip)
+
+    fun dropLastTalkClip(): SpeakerDraft = if (talkClips.isEmpty()) this else copy(talkClips = talkClips.dropLast(1))
+
+    internal fun asSpeaker(number: Int = 0): Speaker = Speaker(
+        number = number,
+        alias = alias.checkedWakeLabel(),
+        clips = clips,
+        augmentedClips = augmentedClips,
+        talkClips = talkClips,
+    )
+}
 
 data class Speaker(
     val number: Int,
@@ -89,7 +134,7 @@ data class Speaker(
 
     fun clearClips(): Speaker = copy(clips = emptyList(), augmentedClips = emptyList(), talkClips = emptyList())
 
-    fun toJson(): JSONObject = JSONObject()
+    internal fun toJson(): JSONObject = JSONObject()
         .put("number", number)
         .put("alias", alias)
         .put("clips", JSONArray(clips))
@@ -103,7 +148,7 @@ data class Speaker(
         }
 
     companion object {
-        fun parse(row: JSONObject): Speaker {
+        internal fun parse(row: JSONObject): Speaker {
             val alias = row.getString("alias").checkedWakeLabel()
             val clips = row.getJSONArray("clips").strings()
             val augArray = row.optJSONArray("augmentedClips")
@@ -149,7 +194,7 @@ data class TrainedCandidate(
     val aliases: Map<Int, String> = emptyMap(),
 )
 
-/** One custom wake word profile and its enrolled speakers. Household sounds are shared across the library. */
+/** One custom wake-word profile and its enrolled speakers. Household sounds are shared across the library. */
 data class WakeProfile(
     val number: Int,
     val name: String,
@@ -175,20 +220,18 @@ data class WakeProfile(
         return copy(
             sensitivityLevel = lv,
             threshold = cutoff,
-            model = model?.let { m ->
-                CustomWakeModel(
-                    threshold = cutoff,
-                    center = m.center,
-                    scale = m.scale,
-                    heads = m.heads,
-                )
-            },
+            model = model?.withThreshold(cutoff),
         )
     }
 
     fun addSpeaker(alias: String = ""): WakeProfile = copy(
         nextMember = nextMember + 1,
         speakers = speakers + Speaker(nextMember, alias.checkedWakeLabel()),
+    )
+
+    fun addSpeaker(draft: SpeakerDraft): WakeProfile = copy(
+        nextMember = nextMember + 1,
+        speakers = speakers + draft.asSpeaker(nextMember),
     )
 
     fun removeSpeaker(memberNumber: Int): WakeProfile = copy(
@@ -219,7 +262,7 @@ data class WakeProfile(
         }
     }
 
-    fun toJson(): JSONObject = JSONObject()
+    internal fun toJson(): JSONObject = JSONObject()
         .put("modelNumber", number)
         .put("name", name)
         .put("nextMember", nextMember)
@@ -231,7 +274,7 @@ data class WakeProfile(
         .put("sensitivityLevel", sensitivityLevel)
 
     companion object {
-        fun parse(json: JSONObject): WakeProfile {
+        internal fun parse(json: JSONObject): WakeProfile {
             val name = json.getString("name").checkedWakeLabel()
             require(name.isNotBlank())
             val rows = json.getJSONArray("speakers")
@@ -265,18 +308,22 @@ data class WakeProfile(
 data class WakeLibrary(
     val nextModel: Int = 1,
     val profiles: List<WakeProfile> = emptyList(),
-    val activeNumber: Int? = null, // null selects the built-in standard detector (e.g. Hey Muse).
+    val activeNumber: Int? = null,
     val householdSounds: List<String> = emptyList(),
 ) {
     fun profile(number: Int): WakeProfile = profiles.first { it.number == number }
     fun profileOrNull(number: Int): WakeProfile? = profiles.firstOrNull { it.number == number }
     val active: WakeProfile? get() = activeNumber?.let(::profile)
-    val primaryProfile: WakeProfile? get() = active ?: profiles.firstOrNull()
 
     fun clearCustomProfiles(): WakeLibrary = copy(profiles = emptyList(), activeNumber = null)
 
-    fun modelLabel(number: Int, standard: String, name: String = profile(number).name): String =
-        if (name == standard || profiles.any { it.number != number && it.name == name }) {
+    fun appendHouseholdSounds(clips: List<String>): WakeLibrary =
+        if (clips.isEmpty()) this else copy(householdSounds = (householdSounds + clips).takeLast(MAX_NEGATIVE_CLIPS))
+
+    fun modelLabel(number: Int, reservedLabel: String = "", name: String = profile(number).name): String =
+        if ((reservedLabel.isNotEmpty() && name == reservedLabel) ||
+            profiles.any { it.number != number && it.name == name }
+        ) {
             numbered(number, name)
         } else {
             name
@@ -333,12 +380,7 @@ data class WakeLibrary(
                     val updatedAlias = candidate.aliases[speaker.number]?.checkedWakeLabel() ?: speaker.alias
                     speaker.copy(alias = updatedAlias)
                 },
-                model = CustomWakeModel(
-                    threshold = cutoff,
-                    center = candidate.model.center,
-                    scale = candidate.model.scale,
-                    heads = candidate.model.heads,
-                ),
+                model = candidate.model.withThreshold(cutoff),
                 threshold = cutoff,
                 recommendedThreshold = rec,
                 sensitivityLevel = lv,
@@ -346,7 +388,7 @@ data class WakeLibrary(
         }.select(candidate.modelNumber)
     }
 
-    fun toJson(): JSONObject = JSONObject()
+    internal fun toJson(): JSONObject = JSONObject()
         .put("nextModel", nextModel)
         .put("activeNumber", activeNumber)
         .put("extractor", WAKE_EXTRACTOR)
@@ -354,7 +396,7 @@ data class WakeLibrary(
         .put("profiles", JSONArray(profiles.map { it.toJson() }))
 
     companion object {
-        fun parse(json: JSONObject): WakeLibrary {
+        internal fun parse(json: JSONObject): WakeLibrary {
             require(json.getString("extractor") == WAKE_EXTRACTOR)
             val rows = json.getJSONArray("profiles")
             val activeNumber = if (json.has("activeNumber") && !json.isNull("activeNumber")) {
@@ -382,7 +424,7 @@ data class WakeLibrary(
     }
 }
 
-/** Atomic JSON store for custom wake-word profiles, outside any Muse Gadget pairing directory. */
+/** Atomic JSON store for custom wake-word profiles. */
 class WakeStore(private val file: File) {
     @Volatile
     private var loaded: WakeLibrary? = try {

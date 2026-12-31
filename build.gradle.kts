@@ -89,7 +89,6 @@ dependencies {
     implementation("com.microsoft.onnxruntime:onnxruntime-android:$ortVersion")
     testRuntimeOnly("com.microsoft.onnxruntime:onnxruntime:$ortVersion")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
@@ -104,7 +103,7 @@ afterEvaluate {
             version = project.version.toString()
             pom {
                 name.set("echo-muse-custom-wake")
-                description.set("On-device custom wake-word enrollment, C++17 NEON ensemble training, Muse voice wizard commands, and 5.5-inch smart display UI for Echo Muse.")
+                description.set("Headless on-device custom wake-word engine (ONNX feature extraction, waveform augmentation, C++17 ARM NEON 4-head ensemble trainer, streaming inference, and draft-safe profile store) for Android.")
                 url.set("https://github.com/nuitsjp/echo-muse-custom-wake")
                 licenses {
                     license {

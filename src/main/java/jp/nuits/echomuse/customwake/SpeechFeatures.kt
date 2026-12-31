@@ -64,7 +64,7 @@ internal class Downsample24k {
 }
 
 /** 80 ms openWakeWord mel + 96-dim speech embedding extractor shared by standby, testing, and enrollment. */
-class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
+internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
     private val env = OrtEnvironment.getEnvironment()
     private val resampler = Downsample24k()
     private val directBlock = FloatArray(PCM_BLOCK_16K)

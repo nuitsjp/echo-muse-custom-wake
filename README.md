@@ -1,16 +1,16 @@
 # echo-muse-custom-wake
 
-On-device custom wake-word library for [Echo Muse](https://github.com/nuitsjp/echo-muse) (Amazon Echo Show 5 2nd Gen, 960×480 landscape touchscreen, Android 9+ / API 28+).
+Headless on-device custom wake-word engine for Android (Android 9+ / API 28+), built for [Echo Muse](https://github.com/nuitsjp/echo-muse).
 
-Everything from voice enrollment to 4-head ensemble training and live detection runs completely on the device—no PC, local HTTP server, or cloud wake-word training service required.
+Everything from utterance capture and waveform augmentation to 4-head ensemble training and streaming detection runs completely on the device—no PC, local HTTP server, cloud wake-word training service, or Android NDK required for app builds. UI screens, navigation, audio cues, and conversational commands stay in the host application.
 
 ## Features
 
-- **Hands-free guided enrollment**: Room background noise (3 × 4 s), close-range wake word (5×), far-field wake word (3×), everyday non-wake speech (2 × 4 s), and optional confusing-phrase capture (4 s). Raw 16 kHz PCM is held only in memory to extract multi-condition ONNX waveform variants and zeroed immediately.
-- **Fast on-device C++17 ARM NEON training**: Prebuilt `libcustom_wake_trainer.so` for `armeabi-v7a` and `arm64-v8a` (no Android NDK required to build consuming apps) trains a 4-head upper-trimmed-mean bottleneck ensemble against bundled negative speech/noise embeddings (`negatives.bin`) in ~30 seconds on Echo Show 5 (`armeabi-v7a`).
-- **Muse conversational wizard commands**: Exposes 7 `wakeword.*` device command specs (`wakeword.status`, `wakeword.set_draft`, `wakeword.start_enrollment`, `wakeword.select`, `wakeword.set_sensitivity`, `wakeword.rename`, `wakeword.remove_member`) and a concise one-question-at-a-time device guide section.
-- **5.5-inch smart display UI**: Drop-in `CustomWakeView`, `WakeDialogView`, and `ProgressRingView` with large glanceable typography, live countdown progress rings and bars, 5-level responsiveness control, and family management screens (Japanese & English).
-- **Decoupled from `muse-gadget-android`**: Communicates with the host app only through `StandardWakeDetector` and `CustomWakeHost` interfaces.
+- **Pure headless engine**: Zero `android.view`, `res/`, `AudioTrack`, or chat-protocol coupling. Host apps own their UI, navigation, audio output/echo suppression, and standard wake-word switching.
+- **Hands-free guided enrollment & draft-safe persistence**: Provides `GuidedEnrollment` plans, single-utterance capture with speech-boundary/clipping detection, in-memory multi-condition ONNX waveform augmentation (room reverb, far-field attenuation, speaking-rate shifts) with immediate raw PCM zeroing, and `SpeakerDraft` + atomic `commitNewProfile` / `commitAddedSpeaker` transactions so cancelling mid-enrollment never alters persisted profiles.
+- **Fast on-device C++17 ARM NEON training**: Prebuilt `libcustom_wake_trainer.so` for `armeabi-v7a` and `arm64-v8a` trains a 4-head upper-trimmed-mean bottleneck ensemble against bundled quantized negative speech/noise embeddings (`negatives.bin`) in ~30 seconds on Amazon Echo Show 5 2nd Gen (`armeabi-v7a`).
+- **Encapsulated streaming audio session**: `CustomWakeAudioSession` handles 16 kHz / 24 kHz PCM feature extraction, active enrollment capture, debounced live testing, and standby inference on the host's audio thread without exposing internal synchronization fields.
+- **Fail-fast asset validation**: `WakeEngine.verifyRequiredAssets()` checks `melspectrogram.onnx`, `embedding_model.onnx`, and `negatives.bin` upfront.
 
 > **Verification note**: Verified on physical Amazon Echo Show 5 2nd Gen (`armeabi-v7a`). The `arm64-v8a` native library is built and included in the AAR, but has not been verified on physical `arm64-v8a` hardware.
 
@@ -38,7 +38,7 @@ The published AAR does **not** redistribute `melspectrogram.onnx` or `embedding_
 
 ```kotlin
 dependencies {
-    implementation("com.github.nuitsjp:echo-muse-custom-wake:v0.1.0")
+    implementation("com.github.nuitsjp:echo-muse-custom-wake:v0.2.0")
 }
 ```
 
@@ -51,7 +51,7 @@ See `echo-muse/app/build.gradle.kts` for the `prepareWakeAssets` Gradle task tha
 .\gradlew.bat testDebugUnitTest
 
 # Build release AAR and install to local Maven repository (~/.m2)
-.\gradlew.bat -PreleaseVersion=v0.1.0 assembleRelease publishToMavenLocal
+.\gradlew.bat "-PreleaseVersion=v0.2.0" assembleRelease publishToMavenLocal
 ```
 
 To rebuild `libcustom_wake_trainer.so` from `src/main/cpp/wake_trainer_jni.cpp` (requires Android NDK & CMake):

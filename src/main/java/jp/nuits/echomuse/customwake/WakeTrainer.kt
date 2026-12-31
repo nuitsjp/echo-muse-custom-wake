@@ -26,7 +26,7 @@ import kotlin.math.sqrt
 /**
  * Memory- and CPU-optimized pure-Kotlin on-device trainer for custom wake words.
  *
- * Key optimizations for 32-bit ARMv7 / 1 GB RAM Android devices (such as Echo Show 5):
+ * Key optimizations for 32-bit ARMv7 / 1 GB RAM Android devices:
  * 1. Zero-copy quantized negative windows via a 96 KB per-channel normalization LUT (< 20 MB peak heap).
  * 2. Streaming per-frame clip projection during hard-negative mining and validation (8x–16x fewer ops).
  * 3. Virtual synthetic hard negatives + on-the-fly positive augmentation with zero heap duplication.

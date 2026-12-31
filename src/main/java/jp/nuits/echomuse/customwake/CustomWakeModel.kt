@@ -8,24 +8,24 @@ import java.util.Base64
 import kotlin.math.exp
 import kotlin.math.min
 
-const val WAKE_CHANNELS = 96
-const val WAKE_STEPS = 16
-const val WAKE_INPUTS = WAKE_STEPS * WAKE_CHANNELS
-const val WAKE_EXTRACTOR = "oww-0.5.1-24k-v1"
-const val MODEL_VERSION_SINGLE = 2
-const val MODEL_VERSION_ENSEMBLE = 3
+internal const val WAKE_CHANNELS = 96
+internal const val WAKE_STEPS = 16
+internal const val WAKE_INPUTS = WAKE_STEPS * WAKE_CHANNELS
+internal const val WAKE_EXTRACTOR = "oww-0.5.1-24k-v1"
+internal const val MODEL_VERSION_SINGLE = 2
+internal const val MODEL_VERSION_ENSEMBLE = 3
 
 internal const val PROJ_DIM = 16
 internal const val PROJ_INPUTS = WAKE_STEPS * PROJ_DIM
 internal const val HIDDEN_DIM = 32
 
-fun FloatArray.packedBase64(): String {
+internal fun FloatArray.packedBase64(): String {
     val bytes = ByteBuffer.allocate(size * 4).order(ByteOrder.LITTLE_ENDIAN)
     bytes.asFloatBuffer().put(this)
     return Base64.getEncoder().encodeToString(bytes.array())
 }
 
-fun String.unpackFloats(expectedCount: Int? = null): FloatArray {
+internal fun String.unpackFloats(expectedCount: Int? = null): FloatArray {
     val bytes = Base64.getDecoder().decode(this)
     require(bytes.size % 4 == 0 && (expectedCount == null || bytes.size == expectedCount * 4))
     val count = bytes.size / 4
@@ -35,12 +35,13 @@ fun String.unpackFloats(expectedCount: Int? = null): FloatArray {
     return result
 }
 
-fun String.unpackClipFrames(): FloatArray {
+internal fun String.unpackClipFrames(): FloatArray {
     val values = unpackFloats()
     require(values.size >= WAKE_INPUTS && values.size % WAKE_CHANNELS == 0)
     return values
 }
 
+/** Validates and trims a wake-word or speaker display label (up to 40 non-control characters). */
 fun String.checkedWakeLabel(): String = trim().also { label ->
     require(
         label.length <= 40 &&
@@ -48,13 +49,13 @@ fun String.checkedWakeLabel(): String = trim().also { label ->
     )
 }
 
-class BottleneckHead(
-    internal val pw: FloatArray,
-    internal val pb: FloatArray,
-    internal val w1: FloatArray,
-    internal val b1: FloatArray,
-    internal val w2: FloatArray,
-    internal val b2: Float,
+internal class BottleneckHead(
+    val pw: FloatArray,
+    val pb: FloatArray,
+    val w1: FloatArray,
+    val b1: FloatArray,
+    val w2: FloatArray,
+    val b2: Float,
 ) {
     init {
         require(
@@ -135,17 +136,23 @@ class BottleneckHead(
     }
 }
 
-class CustomWakeModel(
+/** Opaque trained on-device wake-word ensemble model. */
+class CustomWakeModel internal constructor(
     val threshold: Int,
     internal val center: FloatArray,
     internal val scale: FloatArray,
-    val heads: List<BottleneckHead>,
+    internal val heads: List<BottleneckHead>,
 ) {
     init {
         require(threshold in 5..99)
         require(center.size == WAKE_CHANNELS && scale.size == WAKE_CHANNELS && scale.all { it > 0f })
         require(heads.size in 1..8)
     }
+
+    val headCount: Int get() = heads.size
+
+    internal fun withThreshold(newThreshold: Int): CustomWakeModel =
+        CustomWakeModel(newThreshold, center, scale, heads)
 
     internal fun scoreNormalizedWindow(normWindow: FloatArray): Float {
         if (heads.size == 1) return heads[0].scoreNormalizedWindow(normWindow)
@@ -159,7 +166,7 @@ class CustomWakeModel(
         return aggregateScores(sum, maxScore, heads.size)
     }
 
-    fun score(features: FloatArray): Float {
+    internal fun score(features: FloatArray): Float {
         require(features.size == WAKE_INPUTS)
         val norm = FloatArray(WAKE_INPUTS)
         for (s in 0 until WAKE_STEPS) {
@@ -171,7 +178,7 @@ class CustomWakeModel(
         return scoreNormalizedWindow(norm)
     }
 
-    fun toJson(): JSONObject {
+    internal fun toJson(): JSONObject {
         if (heads.size == 1) {
             return heads.single().toJson()
                 .put("version", MODEL_VERSION_SINGLE)
@@ -197,7 +204,7 @@ class CustomWakeModel(
         internal fun aggregateScores(sum: Float, maxScore: Float, count: Int): Float =
             if (count >= 3) (sum - maxScore) / (count - 1) else sum / count
 
-        fun parse(json: JSONObject): CustomWakeModel {
+        internal fun parse(json: JSONObject): CustomWakeModel {
             val version = json.opt("version")
             require(
                 (version == MODEL_VERSION_SINGLE || version == MODEL_VERSION_ENSEMBLE) &&
@@ -228,7 +235,7 @@ class CustomWakeModel(
 }
 
 /** Ring-buffered streaming scorer across single-head (v2) or ensemble (v3) models. */
-class EnsembleScorer(val model: CustomWakeModel) {
+internal class EnsembleScorer(val model: CustomWakeModel) {
     private val normFrame = FloatArray(WAKE_CHANNELS)
     private val projected = Array(model.heads.size) { FloatArray(PROJ_INPUTS) }
     private var warmed = false
@@ -258,8 +265,6 @@ class EnsembleScorer(val model: CustomWakeModel) {
         }
         val heads = model.heads
         if (!warmed) {
-            // Seed all 16 ring slots with the first real room frame projection so cold resets
-            // (live 3s tests, post-call resume) do not suffer a 1.28s zero-filled dead zone.
             for (h in heads.indices) {
                 val buf = projected[h]
                 heads[h].projectNormalizedFrame(normFrame, 0, buf, 0)

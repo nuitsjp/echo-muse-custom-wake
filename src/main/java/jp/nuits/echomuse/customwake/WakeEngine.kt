@@ -12,362 +12,351 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.Closeable
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Adapter interface for a host app's built-in standard wake-word detector (such as "Hey Muse").
- * Keeps `:custom-wake` completely independent of any specific SDK or communication library.
+ * Loads required wake-word asset files (`melspectrogram.onnx`, `embedding_model.onnx`, `negatives.bin`).
  */
-interface StandardWakeDetector : Closeable {
-    fun setSuppressed(suppressed: Boolean)
-    fun resetWithThreshold(cutoff: Float)
-    fun resetWindow(cutoff: Float)
-    fun reset()
-    fun feed24k(pcm: ShortArray, size: Int): Boolean
-    fun feedPcm(pcm: ByteArray, sampleRateHz: Int): Boolean
-    fun takePeakScore(): Float
-    fun takePeakWindowMean(): Float
+fun interface WakeAssetLoader {
+    fun load(name: String): ByteArray
 }
 
-enum class WakeParamType {
-    STRING,
-    INTEGER,
-    BOOLEAN,
-}
-
-data class WakeCommandParam(
-    val type: WakeParamType,
-    val description: String,
-)
-
-data class WakeCommandSpec(
-    val name: String,
-    val description: String,
-    val required: Map<String, WakeCommandParam> = emptyMap(),
-    val optional: Map<String, WakeCommandParam> = emptyMap(),
-    val execute: (JSONObject) -> JSONObject,
-)
-
-class WakeCommandException(val code: String, override val message: String) : RuntimeException(message)
-
-enum class WakeDialogMode(val wireName: String) {
-    NEW("new"),
-    ADD_MEMBER("add_member"),
-    EDIT("edit"),
-    TROUBLESHOOT("troubleshoot");
-
-    companion object {
-        fun parse(raw: String?): WakeDialogMode? = when (raw?.trim()?.lowercase()) {
-            "new" -> NEW
-            "add_member" -> ADD_MEMBER
-            "edit" -> EDIT
-            "troubleshoot" -> TROUBLESHOOT
-            else -> null
-        }
-    }
-}
-
-enum class WakeEnrollmentMode(val wireName: String) {
-    NEW("new"),
-    ADD_MEMBER("add_member"),
-    SIMILAR_PHRASE("similar_phrase");
-
-    companion object {
-        fun parse(raw: String?): WakeEnrollmentMode? = when (raw?.trim()?.lowercase()) {
-            "new" -> NEW
-            "add_member" -> ADD_MEMBER
-            "similar_phrase" -> SIMILAR_PHRASE
-            else -> null
-        }
-    }
-}
-
-/** Live confirmation state shown on screen while Muse guides wake-word setup one question at a time. */
-data class WakeDialogDraft(
-    val mode: WakeDialogMode,
-    val wakeName: String = "",
-    val memberName: String = "",
-    val detail: String = "",
-)
-
-/** Handoff payload emitted when Muse finishes confirming setup and asks the device to open local recording. */
-data class WakeEnrollmentRequest(
-    val id: Long,
-    val mode: WakeEnrollmentMode,
-    val wakeName: String = "",
-    val memberName: String = "",
-    val phrase: String = "",
-)
-
-/** Live hit notification during continuous wake-word testing on the test/sensitivity screen. */
+/** Live hit notification during continuous wake-word testing. */
 data class WakeLiveHit(
     val count: Int,
     val score: Float,
     val timestampMs: Long,
 )
 
+/** Result of feeding one audio frame into [CustomWakeAudioSession]. */
+data class WakeDetectionResult(
+    val detected: Boolean = false,
+    val decisionScore: Float = 0f,
+    val peakScore: Float = 0f,
+)
+
+/** Immutable snapshot of the custom wake-word engine's persisted and training state. */
 data class WakeEngineState(
     val loadFailed: Boolean = false,
     val library: WakeLibrary? = null,
-    val activeCustomLabel: String? = null,
-    val activeThreshold: Int? = null,
-    val activeSensitivityLevel: Int? = null,
+    val activeProfile: WakeProfile? = null,
     val trainingModelNumber: Int? = null,
     val trainingProgress: Int? = null,
 )
 
+private fun elapsedRealtimeSafe(): Long = try {
+    SystemClock.elapsedRealtime()
+} catch (_: Throwable) {
+    0L
+}
+
+internal data class LiveTestConfig(
+    val model: CustomWakeModel,
+    val threshold: Int,
+)
+
 /**
- * Single audio-thread detector session multiplexing the built-in [StandardWakeDetector],
- * custom [EnsembleScorer], and enrollment [CaptureRequest] without opening a second AudioRecord.
+ * Single audio-thread session for custom wake-word feature extraction, enrollment capture,
+ * continuous live testing, and standby inference.
+ *
+ * Host applications feed captured PCM frames on their audio thread without accessing internal
+ * capture or live-test synchronization primitives directly.
  */
-class WakeAudioSession internal constructor(
-    private val loadAsset: (String) -> ByteArray,
-    private val standardFactory: () -> StandardWakeDetector,
+class CustomWakeAudioSession internal constructor(
+    private val engine: WakeEngine,
+    private val assetLoader: WakeAssetLoader,
 ) : Closeable {
-    private var standard: StandardWakeDetector? = null
     private var extractor: SpeechFeatures? = null
     private var scorer: EnsembleScorer? = null
+    private var currentModel: CustomWakeModel? = null
+    private var currentCapture: CaptureRequest? = null
     private var threshold = 0f
     private var suppressed = false
+    private var lastLiveHitMs = 0L
+    private var lastLiveCutoff = 0
 
     fun setSuppressed(suppressed: Boolean) {
         this.suppressed = suppressed
-        standard?.setSuppressed(suppressed)
         if (suppressed) scorer?.resetWindow()
     }
 
-    fun select(model: CustomWakeModel?, cutoff: Float, enrolling: Boolean) {
-        threshold = cutoff
-        scorer = if (enrolling) null else model?.let(::EnsembleScorer)
-        if (model != null || enrolling) {
-            standard?.close()
-            standard = null
-            if (extractor == null) extractor = SpeechFeatures(loadAsset)
-            extractor!!.reset()
-        } else {
-            extractor?.close()
-            extractor = null
-            if (standard == null) standard = standardFactory()
-            standard!!.setSuppressed(suppressed)
-            standard!!.resetWithThreshold(cutoff)
+    /**
+     * Selects the active custom model for standby detection (or `null` when custom standby is idle).
+     * Active enrollment capture and live testing started via [WakeEngine] automatically take precedence.
+     */
+    fun selectModel(model: CustomWakeModel?, thresholdPercent: Int) {
+        threshold = thresholdPercent.coerceIn(5, 99) / 100f
+        if (currentModel !== model) {
+            currentModel = model
+            scorer = model?.let(::EnsembleScorer)
+            if (model != null) {
+                ensureExtractor().reset()
+            } else if (!engine.isSessionActive) {
+                closeExtractor()
+            }
         }
     }
 
-    fun resetWindow(cutoff: Float) {
-        threshold = cutoff
-        standard?.resetWindow(cutoff)
+    fun resetWindow(thresholdPercent: Int) {
+        threshold = thresholdPercent.coerceIn(5, 99) / 100f
         scorer?.resetWindow()
     }
 
     fun reset() {
-        standard?.reset()
         extractor?.reset()
         scorer?.resetAll()
+        currentCapture = null
+        lastLiveCutoff = 0
     }
 
-    fun feed24k(
-        pcm: ShortArray,
-        size: Int,
-        capture: CaptureRequest? = null,
-        captureReady: Boolean = true,
-    ): Boolean {
-        val pipeline = extractor ?: return standard!!.feed24k(pcm, size)
-        var hit = false
-        pipeline.feedWithBlock(pcm, size) { features, energy, block16k ->
-            if (capture != null) {
-                if (captureReady) capture.append(features, energy, block16k)
-            } else if (!suppressed && scorer!!.append(features) > threshold) {
-                hit = true
-            }
-        }
-        return hit
-    }
-
-    fun feedCaptured(
+    /**
+     * Feeds one captured PCM chunk (preferring native 16 kHz PCM when available, otherwise 24 kHz PCM)
+     * into enrollment capture, live continuous test, or standby wake-word inference.
+     */
+    fun feedPcm(
         nativePcm: ByteArray,
         nativeSampleRate: Int,
         pcm24k: ByteArray,
-        capture: CaptureRequest? = null,
-        captureReady: Boolean = true,
-    ): Boolean {
-        val pipeline = extractor ?: return standard!!.feedPcm(nativePcm, sampleRateHz = nativeSampleRate)
-        var hit = false
-        pipeline.feedPcmWithBlock(nativePcm, nativeSampleRate, pcm24k) { features, energy, block16k ->
-            if (capture != null) {
-                if (captureReady) capture.append(features, energy, block16k)
-            } else if (!suppressed && scorer!!.append(features) > threshold) {
-                hit = true
+        captureStartElapsedMs: Long = 0L,
+        captureEndElapsedMs: Long? = null,
+        nowElapsedMs: Long = elapsedRealtimeSafe(),
+    ): WakeDetectionResult {
+        val capture = engine.activeCapture()
+        if (capture != null) {
+            if (currentCapture !== capture) {
+                currentCapture = capture
+                ensureExtractor().reset()
+            }
+            val ready = capture.startedAtElapsedMs == 0L ||
+                (captureEndElapsedMs != null && captureStartElapsedMs >= capture.startedAtElapsedMs + ENROLL_SETTLE_MS)
+            ensureExtractor().feedPcmWithBlock(nativePcm, nativeSampleRate, pcm24k) { features, energy, block16k ->
+                if (ready) capture.append(features, energy, block16k)
+            }
+            return WakeDetectionResult()
+        }
+        if (currentCapture != null) {
+            currentCapture = null
+            extractor?.reset()
+            scorer?.resetAll()
+        }
+
+        val liveTest = engine.activeLiveTest()
+        if (liveTest != null) {
+            val activeScorer = ensureScorerFor(liveTest.model)
+            val cutoff = liveTest.threshold.coerceIn(5, 99)
+            val cutoffFloat = cutoff / 100f
+            if (lastLiveCutoff != cutoff) {
+                activeScorer.resetWindow()
+                lastLiveCutoff = cutoff
+            }
+            var hit = false
+            ensureExtractor().feedPcmWithBlock(nativePcm, nativeSampleRate, pcm24k) { features, _, _ ->
+                if (!suppressed && activeScorer.append(features) > cutoffFloat) {
+                    hit = true
+                }
+            }
+            val decision = activeScorer.score
+            val peak = activeScorer.peak
+            if (hit && nowElapsedMs - lastLiveHitMs >= LIVE_TEST_DEBOUNCE_MS) {
+                lastLiveHitMs = nowElapsedMs
+                engine.emitLiveTestHit(decision, nowElapsedMs)
+                activeScorer.resetWindow()
+            }
+            return WakeDetectionResult(detected = hit, decisionScore = decision, peakScore = peak)
+        }
+        lastLiveCutoff = 0
+
+        val standbyModel = currentModel ?: return WakeDetectionResult()
+        val activeScorer = ensureScorerFor(standbyModel)
+        var detected = false
+        ensureExtractor().feedPcmWithBlock(nativePcm, nativeSampleRate, pcm24k) { features, _, _ ->
+            if (!suppressed && activeScorer.append(features) > threshold) {
+                detected = true
             }
         }
-        return hit
+        return WakeDetectionResult(
+            detected = detected,
+            decisionScore = activeScorer.score,
+            peakScore = activeScorer.peak,
+        )
     }
 
-    fun takePeakScore(): Float = scorer?.peak ?: standard!!.takePeakScore()
-    fun takePeakWindowMean(): Float = scorer?.score ?: standard!!.takePeakWindowMean()
+    /** Convenience overload for 24 kHz 16-bit PCM short arrays. */
+    fun feed24k(
+        pcm: ShortArray,
+        size: Int,
+        captureStartElapsedMs: Long = 0L,
+        captureEndElapsedMs: Long? = null,
+        nowElapsedMs: Long = elapsedRealtimeSafe(),
+    ): WakeDetectionResult {
+        val capture = engine.activeCapture()
+        if (capture != null) {
+            if (currentCapture !== capture) {
+                currentCapture = capture
+                ensureExtractor().reset()
+            }
+            val ready = capture.startedAtElapsedMs == 0L ||
+                (captureEndElapsedMs != null && captureStartElapsedMs >= capture.startedAtElapsedMs + ENROLL_SETTLE_MS)
+            ensureExtractor().feedWithBlock(pcm, size) { features, energy, block16k ->
+                if (ready) capture.append(features, energy, block16k)
+            }
+            return WakeDetectionResult()
+        }
+        val standbyModel = currentModel ?: return WakeDetectionResult()
+        val activeScorer = ensureScorerFor(standbyModel)
+        var detected = false
+        ensureExtractor().feedWithBlock(pcm, size) { features, _, _ ->
+            if (!suppressed && activeScorer.append(features) > threshold) {
+                detected = true
+            }
+        }
+        return WakeDetectionResult(
+            detected = detected,
+            decisionScore = activeScorer.score,
+            peakScore = activeScorer.peak,
+        )
+    }
 
-    override fun close() {
+    private fun ensureExtractor(): SpeechFeatures =
+        extractor ?: SpeechFeatures(assetLoader::load).also { extractor = it }
+
+    private fun ensureScorerFor(model: CustomWakeModel): EnsembleScorer {
+        val existing = scorer
+        if (existing != null && existing.model === model) return existing
+        ensureExtractor().reset()
+        return EnsembleScorer(model).also { scorer = it }
+    }
+
+    private fun closeExtractor() {
         extractor?.close()
         extractor = null
-        standard?.close()
-        standard = null
+    }
+
+    override fun close() {
+        closeExtractor()
+        scorer = null
+        currentModel = null
+        currentCapture = null
+    }
+
+    companion object {
+        private const val LIVE_TEST_DEBOUNCE_MS = 1_400L
     }
 }
 
 /**
- * Main facade for `:custom-wake`: manages persistence, headless state flow, audio-thread sessions,
- * multi-condition waveform augmentation, on-device ensemble training, live continuous testing,
- * and Muse conversational scenario commands.
+ * Headless on-device custom wake-word engine:
+ * - ONNX speech feature extraction & streaming inference ([CustomWakeAudioSession])
+ * - Memory-only utterance capture & multi-condition waveform augmentation
+ * - C++17 ARM NEON 4-head ensemble training against bundled negative speech/noise embeddings
+ * - Transaction-safe profile persistence ([WakeStore]) with zero UI or chat-protocol coupling
  */
 class WakeEngine(
     val store: WakeStore,
-    internal val loadAsset: (String) -> ByteArray,
-    private val standardDetectorFactory: () -> StandardWakeDetector,
-    private val standardWakeLabel: () -> String = { "Hey Muse" },
+    private val assetLoader: WakeAssetLoader,
     private val onLibraryChanged: () -> Unit = {},
-    private val onDialogDraftChanged: (WakeDialogDraft?) -> Unit = {},
-    private val onEnrollmentRequested: (WakeEnrollmentRequest) -> Unit = {},
 ) : Closeable {
 
     constructor(
         context: Context,
-        standardDetectorFactory: () -> StandardWakeDetector,
         file: File = File(context.applicationContext.noBackupFilesDir, "family-wake.json"),
-        standardWakeLabel: () -> String = { "Hey Muse" },
+        assetSubdir: String = "wake",
         onLibraryChanged: () -> Unit = {},
-        onDialogDraftChanged: (WakeDialogDraft?) -> Unit = {},
-        onEnrollmentRequested: (WakeEnrollmentRequest) -> Unit = {},
     ) : this(
         store = WakeStore(file),
-        loadAsset = { name -> context.applicationContext.assets.open("wake/$name").use { it.readBytes() } },
-        standardDetectorFactory = standardDetectorFactory,
-        standardWakeLabel = standardWakeLabel,
+        assetLoader = WakeAssetLoader { name ->
+            context.applicationContext.assets.open("$assetSubdir/$name").use { it.readBytes() }
+        },
         onLibraryChanged = onLibraryChanged,
-        onDialogDraftChanged = onDialogDraftChanged,
-        onEnrollmentRequested = onEnrollmentRequested,
     )
 
-    val recording = AtomicReference<CaptureRequest?>()
-
-    /** > 0 while the live continuous wake-test screen is listening (value is cutoff in hundredths). */
-    val liveTestThreshold = AtomicInteger(0)
-
-    @Volatile
-    var trialModel: CustomWakeModel? = null
+    private val recordingRef = AtomicReference<CaptureRequest?>()
+    private val liveTestRef = AtomicReference<LiveTestConfig?>()
+    private val liveHitCounter = AtomicInteger(0)
 
     private val augmentMutex = Mutex()
     private var augmentExtractor: SpeechFeatures? = null
-    private val nextEnrollmentId = AtomicLong(0L)
-    private val liveHitCounter = AtomicInteger(0)
 
     private val _state = MutableStateFlow(snapshotState())
     val state: StateFlow<WakeEngineState> = _state.asStateFlow()
 
-    private val _dialogDraft = MutableStateFlow<WakeDialogDraft?>(null)
-    val dialogDraft: StateFlow<WakeDialogDraft?> = _dialogDraft.asStateFlow()
-
-    private val _pendingEnrollment = MutableStateFlow<WakeEnrollmentRequest?>(null)
-    val pendingEnrollment: StateFlow<WakeEnrollmentRequest?> = _pendingEnrollment.asStateFlow()
-
     private val _liveTestHit = MutableStateFlow<WakeLiveHit?>(null)
     val liveTestHit: StateFlow<WakeLiveHit?> = _liveTestHit.asStateFlow()
 
-    private fun snapshotState(trainingModel: Int? = null, progress: Int? = null): WakeEngineState {
-        if (store.loadFailed) {
-            return WakeEngineState(loadFailed = true)
+    val isCaptureActive: Boolean get() = recordingRef.get() != null
+    val isLiveTestActive: Boolean get() = liveTestRef.get() != null
+    val isSessionActive: Boolean get() = isCaptureActive || isLiveTestActive
+
+    internal fun activeCapture(): CaptureRequest? = recordingRef.get()
+    internal fun activeLiveTest(): LiveTestConfig? = liveTestRef.get()
+
+    /**
+     * Fails fast if any required wake-word asset (`melspectrogram.onnx`, `embedding_model.onnx`,
+     * `negatives.bin`) is missing or unreadable from the configured [WakeAssetLoader].
+     */
+    fun verifyRequiredAssets() {
+        for (name in REQUIRED_ASSETS) {
+            val bytes = try {
+                assetLoader.load(name)
+            } catch (e: Exception) {
+                throw IllegalStateException("Missing required custom wake-word asset: $name", e)
+            }
+            check(bytes.isNotEmpty()) { "Empty custom wake-word asset: $name" }
         }
+    }
+
+    private fun snapshotState(trainingModel: Int? = null, progress: Int? = null): WakeEngineState {
+        if (store.loadFailed) return WakeEngineState(loadFailed = true)
         val lib = store.library
-        val active = lib.active
-        val std = standardWakeLabel()
         return WakeEngineState(
             loadFailed = false,
             library = lib,
-            activeCustomLabel = active?.let { lib.modelLabel(it.number, std) },
-            activeThreshold = active?.threshold,
-            activeSensitivityLevel = active?.sensitivityLevel,
+            activeProfile = lib.active,
             trainingModelNumber = trainingModel,
             trainingProgress = progress,
         )
     }
 
     fun refreshState() {
-        _state.update { prev ->
-            snapshotState(prev.trainingModelNumber, prev.trainingProgress)
-        }
+        _state.update { prev -> snapshotState(prev.trainingModelNumber, prev.trainingProgress) }
     }
 
-    fun updateLibrary(change: (WakeLibrary) -> WakeLibrary): WakeLibrary {
-        val updated = store.update(change)
-        refreshState()
-        onLibraryChanged()
-        return updated
-    }
+    fun createAudioSession(): CustomWakeAudioSession = CustomWakeAudioSession(this, assetLoader)
 
-    fun resetUnreadableLibrary(): WakeLibrary {
-        val fresh = store.resetUnreadable()
-        refreshState()
-        onLibraryChanged()
-        return fresh
-    }
-
-    fun setDialogDraft(draft: WakeDialogDraft?) {
-        _dialogDraft.value = draft
-        onDialogDraftChanged(draft)
-    }
-
-    fun clearDialogDraft() = setDialogDraft(null)
-
-    fun consumePendingEnrollment(id: Long): WakeEnrollmentRequest? {
-        val cur = _pendingEnrollment.value
-        if (cur != null && cur.id == id) {
-            _pendingEnrollment.value = null
-            return cur
-        }
-        return null
-    }
-
-    fun clearPendingEnrollment() {
-        _pendingEnrollment.value = null
-    }
-
-    fun startContinuousTest(threshold: Int) {
+    fun startLiveTest(model: CustomWakeModel, thresholdPercent: Int) {
         liveHitCounter.set(0)
         _liveTestHit.value = null
-        liveTestThreshold.set(threshold.coerceIn(5, 99))
+        liveTestRef.set(LiveTestConfig(model, thresholdPercent.coerceIn(5, 99)))
     }
 
-    fun updateContinuousTestThreshold(threshold: Int) {
-        if (liveTestThreshold.get() > 0) {
-            liveTestThreshold.set(threshold.coerceIn(5, 99))
-        }
+    fun updateLiveTestThreshold(thresholdPercent: Int) {
+        val current = liveTestRef.get() ?: return
+        liveHitCounter.set(0)
+        _liveTestHit.value = null
+        liveTestRef.set(current.copy(threshold = thresholdPercent.coerceIn(5, 99)))
     }
 
-    fun stopContinuousTest() {
-        liveTestThreshold.set(0)
+    fun stopLiveTest() {
+        liveTestRef.set(null)
         liveHitCounter.set(0)
         _liveTestHit.value = null
     }
 
-    fun reportLiveTestHit(score: Float) {
-        val count = liveHitCounter.incrementAndGet()
-        _liveTestHit.value = WakeLiveHit(
-            count = count,
-            score = score,
-            timestampMs = elapsedRealtimeSafe(),
-        )
+    fun cancelActiveCapture(cause: Throwable? = null) {
+        recordingRef.getAndSet(null)?.cancel(cause)
     }
-
-    fun createAudioSession(): WakeAudioSession = WakeAudioSession(loadAsset, standardDetectorFactory)
 
     fun clearActiveSessionState() {
-        trialModel = null
-        stopContinuousTest()
-        recording.getAndSet(null)?.cancel()
+        stopLiveTest()
+        cancelActiveCapture()
+    }
+
+    internal fun emitLiveTestHit(score: Float, timestampMs: Long) {
+        val count = liveHitCounter.incrementAndGet()
+        _liveTestHit.value = WakeLiveHit(count = count, score = score, timestampMs = timestampMs)
     }
 
     suspend fun releaseAugmentResources() {
@@ -379,7 +368,7 @@ class WakeEngine(
 
     /**
      * Records one positive wake-word utterance (~3.6s window) and extracts 3 multi-condition
-     * ONNX waveform variants off the audio thread, discarding all raw PCM immediately.
+     * ONNX waveform variants off the audio thread, zeroing all raw PCM immediately.
      */
     suspend fun recordUtterance(
         timeoutMs: Long = 11_000L,
@@ -393,18 +382,18 @@ class WakeEngine(
             startedAtElapsedMs = startedAtElapsedMs,
             onStart = onStart,
         )
-        check(recording.compareAndSet(null, request)) { "Recording already in progress" }
+        check(recordingRef.compareAndSet(null, request)) { "Recording already in progress" }
         val captured = try {
             withTimeout(timeoutMs) { request.result.await() }
         } finally {
-            recording.compareAndSet(request, null)
+            recordingRef.compareAndSet(request, null)
         }
         return try {
             val slice = captured.slice16k
             val variants = if (slice != null) {
                 withContext(dispatcher) {
                     augmentMutex.withLock {
-                        val feat = augmentExtractor ?: SpeechFeatures(loadAsset).also { augmentExtractor = it }
+                        val feat = augmentExtractor ?: SpeechFeatures(assetLoader::load).also { augmentExtractor = it }
                         WaveformAugmenter.extractVariants(
                             slice16k = slice,
                             warmupBlocks = captured.warmupBlocks,
@@ -422,7 +411,7 @@ class WakeEngine(
         }
     }
 
-    /** Records a 4.0-second negative feature clip (normal everyday talk, household sound, or similar phrase). */
+    /** Records a 4.0-second negative feature clip (everyday talk, household sound, or similar phrase). */
     suspend fun recordNegativeClip(
         steps: Int = ENROLL_NEGATIVE_STEPS,
         timeoutMs: Long = 11_000L,
@@ -435,16 +424,16 @@ class WakeEngine(
             startedAtElapsedMs = startedAtElapsedMs,
             onStart = onStart,
         )
-        check(recording.compareAndSet(null, request)) { "Recording already in progress" }
+        check(recordingRef.compareAndSet(null, request)) { "Recording already in progress" }
         try {
             val captured = withTimeout(timeoutMs) { request.result.await() }
             return captured.primaryClip
         } finally {
-            recording.compareAndSet(request, null)
+            recordingRef.compareAndSet(request, null)
         }
     }
 
-    /** Runs 4-head ensemble training completely on the device. */
+    /** Runs C++17 ARM NEON (with pure-Kotlin JVM fallback) 4-head ensemble training on device. */
     suspend fun trainOnDevice(
         modelNumber: Int,
         newName: String? = null,
@@ -458,7 +447,7 @@ class WakeEngine(
         check(lib.canTrain(profile)) { "Model $modelNumber does not have enough training clips" }
         _state.update { snapshotState(modelNumber, 0) }
         try {
-            val negBytes = withContext(Dispatchers.IO) { loadAsset("negatives.bin") }
+            val negBytes = withContext(Dispatchers.IO) { assetLoader.load("negatives.bin") }
             return WakeTrainer.trainProfile(
                 profile = profile,
                 householdSounds = lib.householdSounds,
@@ -475,244 +464,103 @@ class WakeEngine(
         }
     }
 
-    fun deviceGuideSection(): String = defaultGuideSection(standardWakeLabel())
+    // -------------------------------------------------------------------------
+    // Typed, Transaction-Safe Persistence Operations
+    // -------------------------------------------------------------------------
 
-    fun commandSpecs(): List<WakeCommandSpec> = commandSpecsFor { this }
-
-    fun isWakeCommand(name: String): Boolean = isWakeCommandName(name)
-
-    fun executeCommand(name: String, params: JSONObject): JSONObject = when (name) {
-        "wakeword.status" -> executeStatusCommand()
-        "wakeword.set_draft" -> executeSetDraftCommand(params)
-        "wakeword.start_enrollment" -> executeStartEnrollmentCommand(params)
-        "wakeword.select" -> executeSelectCommand(params)
-        "wakeword.set_sensitivity" -> executeSetSensitivityCommand(params)
-        "wakeword.rename" -> executeRenameCommand(params)
-        "wakeword.remove_member" -> executeRemoveMemberCommand(params)
-        else -> throw WakeCommandException("unsupported", "unknown command: $name")
+    fun updateLibrary(change: (WakeLibrary) -> WakeLibrary): WakeLibrary {
+        val updated = store.update(change)
+        refreshState()
+        onLibraryChanged()
+        return updated
     }
 
-    private fun requireReadableLibrary(): WakeLibrary {
-        if (store.loadFailed) {
-            throw WakeCommandException("unavailable", "wake-word data could not be read")
-        }
-        return store.library
-    }
-
-    private fun strictIntParam(params: JSONObject, key: String): Int? {
-        if (!params.has(key) || params.isNull(key)) return null
-        val raw = params.opt(key)
-        if (raw is Boolean || raw !is Number) {
-            throw WakeCommandException("invalid_params", "$key must be an integer")
-        }
-        val d = raw.toDouble()
-        if (!d.isFinite() || d % 1.0 != 0.0 || d < Int.MIN_VALUE || d > Int.MAX_VALUE) {
-            throw WakeCommandException("invalid_params", "$key must be an integer")
-        }
-        return d.toInt()
-    }
-
-    private fun optionalLabel(params: JSONObject, key: String): String? {
-        if (!params.has(key) || params.isNull(key)) return null
-        val raw = params.opt(key)
-        if (raw !is String) {
-            throw WakeCommandException("invalid_params", "$key must be a string")
-        }
-        return try {
-            raw.checkedWakeLabel()
-        } catch (_: IllegalArgumentException) {
-            throw WakeCommandException("invalid_params", "$key must be up to 40 valid characters")
-        }
-    }
-
-    private fun statusPayload(lib: WakeLibrary): JSONObject {
-        val std = standardWakeLabel()
-        val custom = lib.primaryProfile
-        val active = lib.active
-        val draft = _dialogDraft.value
-        val out = JSONObject()
-            .put("standard_name", std)
-            .put("active_mode", if (active != null) "custom" else "standard")
-            .put("active_name", active?.let { lib.modelLabel(it.number, std) } ?: std)
-            .put("household_sounds", lib.householdSounds.size)
-        if (custom != null) {
-            out.put(
-                "custom",
-                JSONObject()
-                    .put("name", custom.name)
-                    .put("trained", custom.model != null)
-                    .put("sensitivity_level", custom.sensitivityLevel)
-                    .put("similar_phrases", custom.similarPhrases.size)
-                    .put(
-                        "members",
-                        JSONArray(
-                            custom.speakers.map { sp ->
-                                JSONObject()
-                                    .put("member_number", sp.number)
-                                    .put("name", sp.alias.ifBlank { "メンバー${sp.number}" })
-                                    .put("clips", sp.clips.size)
-                            },
-                        ),
-                    ),
-            )
-        } else {
-            out.put("custom", JSONObject.NULL)
-        }
-        if (draft != null) {
-            out.put(
-                "dialog_draft",
-                JSONObject()
-                    .put("mode", draft.mode.wireName)
-                    .put("wake_name", draft.wakeName)
-                    .put("member_name", draft.memberName)
-                    .put("detail", draft.detail),
-            )
-        }
-        return out
-    }
-
-    private fun executeStatusCommand(): JSONObject = statusPayload(requireReadableLibrary())
-
-    private fun executeSetDraftCommand(params: JSONObject): JSONObject {
-        val prev = _dialogDraft.value
-        val mode = if (params.has("mode") && !params.isNull("mode")) {
-            WakeDialogMode.parse(params.opt("mode") as? String)
-                ?: throw WakeCommandException("invalid_params", "mode must be new, add_member, edit, or troubleshoot")
-        } else {
-            prev?.mode ?: WakeDialogMode.NEW
-        }
-        val wakeName = optionalLabel(params, "wake_name") ?: prev?.wakeName ?: ""
-        val memberName = optionalLabel(params, "member_name") ?: prev?.memberName ?: ""
-        val detail = optionalLabel(params, "detail") ?: prev?.detail ?: ""
-        val next = WakeDialogDraft(
-            mode = mode,
-            wakeName = wakeName,
-            memberName = memberName,
-            detail = detail,
-        )
-        setDialogDraft(next)
-        return JSONObject()
-            .put("ok", true)
-            .put("mode", next.mode.wireName)
-            .put("wake_name", next.wakeName)
-            .put("member_name", next.memberName)
-            .put("detail", next.detail)
-    }
-
-    private fun executeStartEnrollmentCommand(params: JSONObject): JSONObject {
-        val lib = requireReadableLibrary()
-        val mode = WakeEnrollmentMode.parse(params.opt("mode") as? String)
-            ?: throw WakeCommandException("invalid_params", "mode must be new, add_member, or similar_phrase")
-        val wakeName = optionalLabel(params, "wake_name").orEmpty().ifBlank {
-            _dialogDraft.value?.wakeName.orEmpty().ifBlank { lib.primaryProfile?.name.orEmpty() }
-        }
-        val memberName = optionalLabel(params, "member_name").orEmpty().ifBlank {
-            _dialogDraft.value?.memberName.orEmpty()
-        }
-        val phrase = optionalLabel(params, "phrase").orEmpty().ifBlank {
-            _dialogDraft.value?.detail.orEmpty()
-        }
-        if ((mode == WakeEnrollmentMode.ADD_MEMBER || mode == WakeEnrollmentMode.SIMILAR_PHRASE) &&
-            lib.primaryProfile == null
-        ) {
-            throw WakeCommandException("not_found", "no custom wake word is configured yet")
-        }
-        val request = WakeEnrollmentRequest(
-            id = nextEnrollmentId.incrementAndGet(),
-            mode = mode,
-            wakeName = wakeName,
-            memberName = memberName,
-            phrase = phrase,
-        )
-        _pendingEnrollment.value = request
-        onEnrollmentRequested(request)
-        return JSONObject()
-            .put("ok", true)
-            .put("mode", request.mode.wireName)
-            .put("wake_name", request.wakeName)
-            .put("member_name", request.memberName)
-            .put("phrase", request.phrase)
-            .put("next_step", "Say one short closing sentence that local recording is starting, then stop speaking.")
-    }
-
-    private fun executeSelectCommand(params: JSONObject): JSONObject {
-        val lib = requireReadableLibrary()
-        val mode = (params.opt("mode") as? String)?.trim()?.lowercase()
-            ?: throw WakeCommandException("invalid_params", "mode must be standard or custom")
-        val updated = when (mode) {
-            "standard" -> updateLibrary { it.select(null) }
-            "custom" -> {
-                val target = lib.primaryProfile
-                    ?: throw WakeCommandException("not_found", "no custom wake word is configured")
-                if (target.model == null) {
-                    throw WakeCommandException("untrained", "custom wake word is not trained yet")
-                }
-                updateLibrary { it.select(target.number) }
+    /**
+     * Atomically creates a new profile populated with [draft] (and any newly recorded
+     * [newHouseholdSounds]). Because nothing is written until enrollment finishes, cancelling
+     * mid-enrollment preserves any existing profiles completely untouched.
+     */
+    fun commitNewProfile(
+        name: String,
+        draft: SpeakerDraft,
+        newHouseholdSounds: List<String> = emptyList(),
+        replaceExisting: Boolean = false,
+    ): WakeProfile {
+        var createdNumber = 0
+        val updated = updateLibrary { lib ->
+            val withSounds = lib.appendHouseholdSounds(newHouseholdSounds)
+            val base = if (replaceExisting) withSounds.clearCustomProfiles() else withSounds
+            val modelNum = base.nextModel
+            createdNumber = modelNum
+            base.addModel(name).update(modelNum) { profile ->
+                profile.addSpeaker(draft)
             }
-            else -> throw WakeCommandException("invalid_params", "mode must be standard or custom")
         }
-        return statusPayload(updated)
+        return updated.profile(createdNumber)
     }
 
-    private fun executeSetSensitivityCommand(params: JSONObject): JSONObject {
-        val lib = requireReadableLibrary()
-        val level = strictIntParam(params, "level")
-            ?: throw WakeCommandException("invalid_params", "level must be an integer from 1 to 5")
-        if (level !in WakeSensitivity.MIN_LEVEL..WakeSensitivity.MAX_LEVEL) {
-            throw WakeCommandException("invalid_params", "level must be an integer from 1 to 5")
+    /**
+     * Atomically appends [draft] (and any newly recorded [newHouseholdSounds]) to an existing
+     * profile. Cancelling mid-enrollment leaves zero empty speaker stubs behind.
+     */
+    fun commitAddedSpeaker(
+        modelNumber: Int,
+        draft: SpeakerDraft,
+        newHouseholdSounds: List<String> = emptyList(),
+    ): WakeProfile {
+        val updated = updateLibrary { lib ->
+            lib.appendHouseholdSounds(newHouseholdSounds)
+                .update(modelNumber) { profile -> profile.addSpeaker(draft) }
         }
-        val target = lib.primaryProfile
-            ?: throw WakeCommandException("not_found", "no custom wake word is configured")
-        val updated = updateLibrary { cur ->
-            cur.update(target.number) { it.withSensitivityLevel(level) }
-        }
-        return statusPayload(updated)
+        return updated.profile(modelNumber)
     }
 
-    private fun executeRenameCommand(params: JSONObject): JSONObject {
-        val lib = requireReadableLibrary()
-        val target = lib.primaryProfile
-            ?: throw WakeCommandException("not_found", "no custom wake word is configured")
-        val newWake = optionalLabel(params, "wake_name")
-        val oldMember = optionalLabel(params, "member_name")
-        val newMember = optionalLabel(params, "new_member_name")
-        if (newWake == null && oldMember == null) {
-            throw WakeCommandException("invalid_params", "provide wake_name and/or member_name with new_member_name")
-        }
-        var updated = lib
-        if (newWake != null) {
-            if (newWake.isBlank()) throw WakeCommandException("invalid_params", "wake_name must not be blank")
-            updated = updateLibrary { it.renameModel(target.number, newWake) }
-        }
-        if (oldMember != null) {
-            if (newMember == null || newMember.isBlank()) {
-                throw WakeCommandException("invalid_params", "new_member_name must not be blank")
+    fun appendHouseholdSounds(clips: List<String>): WakeLibrary =
+        updateLibrary { it.appendHouseholdSounds(clips) }
+
+    fun appendSimilarPhrase(modelNumber: Int, clip: String): WakeLibrary =
+        updateLibrary { lib ->
+            lib.update(modelNumber) { p ->
+                p.copy(similarPhrases = (p.similarPhrases + clip).takeLast(MAX_NEGATIVE_CLIPS))
             }
-            val currentProfile = updated.profile(target.number)
-            val speaker = currentProfile.speakerByLabelOrNull(oldMember)
-                ?: throw WakeCommandException("not_found", "unknown member: $oldMember")
-            updated = updateLibrary { it.renameMember(target.number, speaker.number, newMember) }
         }
-        return statusPayload(updated)
-    }
 
-    private fun executeRemoveMemberCommand(params: JSONObject): JSONObject {
-        val lib = requireReadableLibrary()
-        val target = lib.primaryProfile
-            ?: throw WakeCommandException("not_found", "no custom wake word is configured")
-        val memberName = optionalLabel(params, "member_name")
-        if (memberName.isNullOrBlank()) {
-            throw WakeCommandException("invalid_params", "member_name must not be blank")
+    fun applyTrainedCandidate(
+        candidate: TrainedCandidate,
+        cutoff: Int,
+        sensitivityLevel: Int = WakeSensitivity.levelForThreshold(candidate.evaluation.recommendedThreshold, cutoff),
+    ): WakeLibrary = updateLibrary { it.applyCandidate(candidate, cutoff, sensitivityLevel) }
+
+    fun selectProfile(modelNumber: Int?): WakeLibrary = updateLibrary { it.select(modelNumber) }
+
+    fun setSensitivityLevel(modelNumber: Int, level: Int): WakeLibrary =
+        updateLibrary { lib -> lib.update(modelNumber) { it.withSensitivityLevel(level) } }
+
+    fun renameProfile(modelNumber: Int, newName: String): WakeLibrary =
+        updateLibrary { it.renameModel(modelNumber, newName) }
+
+    fun renameSpeaker(modelNumber: Int, memberNumber: Int, newAlias: String): WakeLibrary =
+        updateLibrary { it.renameMember(modelNumber, memberNumber, newAlias) }
+
+    fun removeSpeaker(modelNumber: Int, memberNumber: Int, removeEmptyProfile: Boolean = true): WakeLibrary =
+        updateLibrary { lib ->
+            val after = lib.update(modelNumber) { it.removeSpeaker(memberNumber) }
+            if (removeEmptyProfile && after.profile(modelNumber).speakers.isEmpty()) {
+                after.removeModel(modelNumber)
+            } else {
+                after
+            }
         }
-        val speaker = target.speakerByLabelOrNull(memberName)
-            ?: throw WakeCommandException("not_found", "unknown member: $memberName")
-        val updated = updateLibrary { cur ->
-            val after = cur.update(target.number) { it.removeSpeaker(speaker.number) }
-            if (after.profile(target.number).speakers.isEmpty()) after.removeModel(target.number) else after
-        }
-        return statusPayload(updated)
-            .put("removed_member", memberName)
-            .put("needs_retrain", updated.primaryProfile != null)
+
+    fun deleteProfile(modelNumber: Int): WakeLibrary = updateLibrary { it.removeModel(modelNumber) }
+
+    fun clearAllProfiles(): WakeLibrary = updateLibrary { WakeLibrary() }
+
+    fun resetUnreadableLibrary(): WakeLibrary {
+        val fresh = store.resetUnreadable()
+        refreshState()
+        onLibraryChanged()
+        return fresh
     }
 
     override fun close() {
@@ -722,91 +570,10 @@ class WakeEngine(
     }
 
     companion object {
-        private val COMMAND_NAMES = setOf(
-            "wakeword.status",
-            "wakeword.set_draft",
-            "wakeword.start_enrollment",
-            "wakeword.select",
-            "wakeword.set_sensitivity",
-            "wakeword.rename",
-            "wakeword.remove_member",
+        val REQUIRED_ASSETS: List<String> = listOf(
+            "melspectrogram.onnx",
+            "embedding_model.onnx",
+            "negatives.bin",
         )
-
-        fun isWakeCommandName(name: String): Boolean = name in COMMAND_NAMES
-
-        fun defaultGuideSection(standardLabel: String = "Hey Muse"): String =
-            "- Custom on-device wake word alongside \"$standardLabel\": use `wakeword.status`, `wakeword.set_draft`, `wakeword.start_enrollment`, `wakeword.select`, `wakeword.set_sensitivity` (1=fewest false triggers to 5=most responsive), `wakeword.rename`, and `wakeword.remove_member`.\n" +
-                "- Wake-word setup rule: ask strictly ONE question per turn (never ask two items at once). " +
-                "For a new wake word: (1) if unknown, ask only for the desired wake word (recommend 4-7 characters); " +
-                "(2) once answered, immediately call `wakeword.set_draft` with `mode=new` and `wake_name` so it appears on screen, then ask only for the first speaker's name (in Japanese: 「最初に声を登録する人のお名前を教えてください」); " +
-                "(3) once answered, call `wakeword.set_draft` with both `wake_name` and `member_name`, confirm briefly, and on agreement call `wakeword.start_enrollment(mode=new)`.\n" +
-                "- For adding a family member: ask only for the person's name (「声を登録する人のお名前を教えてください」), call `wakeword.set_draft(mode=add_member)`, then `wakeword.start_enrollment(mode=add_member)`. " +
-                "For false triggers or misses: offer sensitivity 1-5 (`wakeword.set_sensitivity`) or recording the confusing word for 4s (`wakeword.start_enrollment(mode=similar_phrase, phrase=...)`). " +
-                "After `wakeword.start_enrollment`, say one brief closing sentence that local recording is starting, then stop speaking."
-
-        fun commandSpecsFor(engineProvider: () -> WakeEngine): List<WakeCommandSpec> = listOf(
-            WakeCommandSpec(
-                name = "wakeword.status",
-                description = "Inspect active wake word, custom wake word name, 1-5 sensitivity level, enrolled family members, and any active setup draft.",
-            ) { params -> engineProvider().executeCommand("wakeword.status", params) },
-            WakeCommandSpec(
-                name = "wakeword.set_draft",
-                description = "Display confirmed wake word and/or speaker name on the Echo Show 5 screen immediately during setup dialogue.",
-                optional = mapOf(
-                    "mode" to WakeCommandParam(WakeParamType.STRING, "One of: new, add_member, edit, troubleshoot."),
-                    "wake_name" to WakeCommandParam(WakeParamType.STRING, "Confirmed custom wake word label (up to 40 chars)."),
-                    "member_name" to WakeCommandParam(WakeParamType.STRING, "Confirmed person's name whose voice will be enrolled."),
-                    "detail" to WakeCommandParam(WakeParamType.STRING, "Optional short note (e.g. confusing word for troubleshoot)."),
-                ),
-            ) { params -> engineProvider().executeCommand("wakeword.set_draft", params) },
-            WakeCommandSpec(
-                name = "wakeword.start_enrollment",
-                description = "End the voice call cleanly after one closing sentence and open local on-device hands-free recording.",
-                required = mapOf(
-                    "mode" to WakeCommandParam(WakeParamType.STRING, "One of: new, add_member, similar_phrase."),
-                ),
-                optional = mapOf(
-                    "wake_name" to WakeCommandParam(WakeParamType.STRING, "Custom wake word name (for mode=new)."),
-                    "member_name" to WakeCommandParam(WakeParamType.STRING, "Speaker name (for mode=new or add_member)."),
-                    "phrase" to WakeCommandParam(WakeParamType.STRING, "Confusing phrase to reject (for mode=similar_phrase)."),
-                ),
-            ) { params -> engineProvider().executeCommand("wakeword.start_enrollment", params) },
-            WakeCommandSpec(
-                name = "wakeword.select",
-                description = "Switch active wake word between standard (Hey Muse) and custom.",
-                required = mapOf(
-                    "mode" to WakeCommandParam(WakeParamType.STRING, "Either 'standard' or 'custom'."),
-                ),
-            ) { params -> engineProvider().executeCommand("wakeword.select", params) },
-            WakeCommandSpec(
-                name = "wakeword.set_sensitivity",
-                description = "Set custom wake-word responsiveness from 1 (fewest false triggers) to 5 (most responsive; 3 is standard).",
-                required = mapOf(
-                    "level" to WakeCommandParam(WakeParamType.INTEGER, "Integer from 1 to 5."),
-                ),
-            ) { params -> engineProvider().executeCommand("wakeword.set_sensitivity", params) },
-            WakeCommandSpec(
-                name = "wakeword.rename",
-                description = "Rename the custom wake word label and/or a family member's name.",
-                optional = mapOf(
-                    "wake_name" to WakeCommandParam(WakeParamType.STRING, "New custom wake word display label."),
-                    "member_name" to WakeCommandParam(WakeParamType.STRING, "Existing family member name to rename."),
-                    "new_member_name" to WakeCommandParam(WakeParamType.STRING, "New name for member_name."),
-                ),
-            ) { params -> engineProvider().executeCommand("wakeword.rename", params) },
-            WakeCommandSpec(
-                name = "wakeword.remove_member",
-                description = "Remove an enrolled family member by name.",
-                required = mapOf(
-                    "member_name" to WakeCommandParam(WakeParamType.STRING, "Family member name from wakeword.status."),
-                ),
-            ) { params -> engineProvider().executeCommand("wakeword.remove_member", params) },
-        )
-
-        private fun elapsedRealtimeSafe(): Long = try {
-            SystemClock.elapsedRealtime()
-        } catch (_: Throwable) {
-            0L
-        }
     }
 }

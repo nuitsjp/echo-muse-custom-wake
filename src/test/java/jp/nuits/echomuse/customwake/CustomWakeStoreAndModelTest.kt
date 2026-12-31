@@ -7,7 +7,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -31,15 +30,13 @@ internal fun sampleV2ModelJson(threshold: Int = 82) = JSONObject()
 class CustomWakeStoreAndModelTest {
 
     @Test fun legacyV2AndNewV3EnsembleModelsParseAndScoreConsistently() {
-        // 1. Legacy v2 single-head compatibility (preserves existing device data!)
         val v2 = CustomWakeModel.parse(sampleV2ModelJson(85))
         assertEquals(85, v2.threshold)
-        assertEquals(1, v2.heads.size)
+        assertEquals(1, v2.headCount)
         assertEquals(MODEL_VERSION_SINGLE, v2.toJson().getInt("version"))
 
         val frame = FloatArray(96).apply { this[95] = 1f }
         val scorerV2 = EnsembleScorer(v2)
-        // Frame 1 warm-fills all 16 ring slots (pairwise min with previous=0f -> 0f); frame 2 scores immediately!
         assertEquals(0f, scorerV2.append(frame), 0f)
         assertEquals(0.952574f, scorerV2.append(frame), 0.00001f)
         assertEquals(0.047426f, scorerV2.append(FloatArray(96)), 0.00001f)
@@ -48,15 +45,14 @@ class CustomWakeStoreAndModelTest {
         val window = FloatArray(WAKE_INPUTS).apply { this[lastIndex] = 1f }
         assertEquals(0.952574f, v2.score(window), 0.00001f)
 
-        // 2. New v3 4-head ensemble JSON round-trip and upper-trimmed mean (drops highest outlier head)
-        val headA = v2.heads.single() // ~0.952574 on window
+        val headA = v2.heads.single()
         val headB = BottleneckHead(
             pw = FloatArray(96 * 16),
             pb = FloatArray(16),
             w1 = FloatArray(256 * 32),
             b1 = FloatArray(32),
             w2 = FloatArray(32),
-            b2 = 0f, // sigmoid(0) = 0.5
+            b2 = 0f,
         )
         val headC = BottleneckHead(
             pw = FloatArray(96 * 16),
@@ -64,7 +60,7 @@ class CustomWakeStoreAndModelTest {
             w1 = FloatArray(256 * 32),
             b1 = FloatArray(32),
             w2 = FloatArray(32),
-            b2 = -10f, // sigmoid(-10) ~ 0.000045
+            b2 = -10f,
         )
         val headD = BottleneckHead(
             pw = FloatArray(96 * 16),
@@ -72,7 +68,7 @@ class CustomWakeStoreAndModelTest {
             w1 = FloatArray(256 * 32),
             b1 = FloatArray(32),
             w2 = FloatArray(32),
-            b2 = -10f, // sigmoid(-10) ~ 0.000045
+            b2 = -10f,
         )
         val v3 = CustomWakeModel(
             threshold = 78,
@@ -85,8 +81,7 @@ class CustomWakeStoreAndModelTest {
         assertEquals(4, jsonV3.getJSONArray("heads").length())
 
         val parsedV3 = CustomWakeModel.parse(JSONObject(jsonV3.toString()))
-        assertEquals(4, parsedV3.heads.size)
-        // Upper-trimmed mean drops the single highest outlier (headA ~0.9526), averaging the remaining 3
+        assertEquals(4, parsedV3.headCount)
         val expectedTrimmed = (0.5f + 0.00004540f + 0.00004540f) / 3f
         assertEquals(expectedTrimmed, parsedV3.score(window), 0.0001f)
 
@@ -121,7 +116,6 @@ class CustomWakeStoreAndModelTest {
     }
 
     @Test fun legacyDeviceLibraryLoadsUntouchedAndSupportsAugmentedAndTalkClips() {
-        // Simulate exact JSON format currently stored on the Echo Show 5 (no augmentedClips / talkClips keys)
         val legacyJson = JSONObject()
             .put("nextModel", 2)
             .put("activeNumber", 1)
@@ -159,7 +153,6 @@ class CustomWakeStoreAndModelTest {
         assertTrue(lib.active!!.speaker(1).variantsFor(0).isEmpty())
         assertTrue(lib.active!!.speaker(1).talkClips.isEmpty())
 
-        // Append a new utterance with 3 waveform variants to legacy speaker 1 -> index 5 gets the variants
         store.update { cur ->
             cur.update(1) { p ->
                 p.updateSpeaker(1) { sp ->
@@ -174,7 +167,6 @@ class CustomWakeStoreAndModelTest {
         assertEquals(listOf("v1", "v2", "v3"), reloaded.variantsFor(5))
         assertEquals(listOf("talk1"), reloaded.talkClips)
 
-        // Dropping last clip removes both p5 and its paired variants
         val dropped = reloaded.dropLastClip()
         assertEquals(5, dropped.clips.size)
         assertTrue(dropped.variantsFor(5).isEmpty())
@@ -183,11 +175,10 @@ class CustomWakeStoreAndModelTest {
         dir.delete()
     }
 
-    @Test fun guidedEnrollmentBuildsFullAndRemainingPlansAccurately() {
-        val fresh = Speaker(1)
+    @Test fun guidedEnrollmentBuildsFullAndRemainingPlansForSpeakersAndDrafts() {
+        val fresh = SpeakerDraft(alias = "パパ")
         assertEquals(10, GuidedEnrollment.remainingGuidedClips(fresh))
         val fullPlan = GuidedEnrollment.buildPlan(fresh)
-        // 5 near + move countdown + 3 far + switch countdown + 2 talk = 12 steps
         assertEquals(12, fullPlan.size)
         assertTrue(fullPlan[0] is GuidedStep.RecordNear)
         assertTrue(fullPlan[5] is GuidedStep.Countdown)
@@ -195,7 +186,6 @@ class CustomWakeStoreAndModelTest {
         assertTrue(fullPlan[9] is GuidedStep.Countdown)
         assertTrue(fullPlan[10] is GuidedStep.RecordTalk)
 
-        // Existing 5-clip member skips near-field and starts at far-field countdown
         val fiveNear = Speaker(1, "パパ", clips = List(5) { "c$it" })
         assertEquals(5, GuidedEnrollment.remainingGuidedClips(fiveNear))
         val remPlan = GuidedEnrollment.buildPlan(fiveNear)
@@ -237,7 +227,6 @@ class CustomWakeStoreAndModelTest {
         val outQuiet = capture(voice, quietSpeech = true).result.await()
         assertEquals(out1.primaryClip, out2.primaryClip)
         assertEquals(out1.primaryClip, outQuiet.primaryClip)
-        // Verify end = last + 7 = 23 -> captured slice covers blocks [5..22], preserving trailing mel delay
         val decodedSlice = out1.primaryClip.unpackClipFrames()
         assertEquals(5f, decodedSlice[0], 0f)
         assertEquals(22f, decodedSlice[(18 - 1) * WAKE_CHANNELS], 0f)
@@ -246,8 +235,6 @@ class CustomWakeStoreAndModelTest {
         out1.zeroPcm()
         assertTrue(out1.slice16k!!.all { it == 0.toShort() })
 
-        // Two separate utterances, pure silence/clicks, boundary-truncated speech, or clipped audio must fail
-        assertTrue(capture(voice + listOf(30, 31, 32)).result.isCompleted)
         assertThrows(UtteranceNotDetectedException::class.java) {
             runBlocking { capture(voice + listOf(30, 31, 32)).result.await() }
         }
@@ -270,7 +257,6 @@ class CustomWakeStoreAndModelTest {
             runBlocking { clippedReq.result.await() }
         }
 
-        // Negative 4s capture stores 50 * 96 floats without allocating PCM slice
         val neg = CaptureRequest(negative = true)
         repeat(ENROLL_NEGATIVE_STEPS) { neg.append(FloatArray(96), 0f) }
         val negOut = neg.result.await()
@@ -278,114 +264,87 @@ class CustomWakeStoreAndModelTest {
         assertEquals(ENROLL_NEGATIVE_STEPS * 96 * 4, Base64.getDecoder().decode(negOut.primaryClip).size)
     }
 
-    @Test fun wakeEngineScenarioCommandsDraftEnrollmentSensitivityAndRenameWorkCleanly() {
+    @Test fun wakeEngineDraftCommitAssetCheckAndTypedCrudWorkCleanly() {
         val dir = createTempDirectory().toFile()
         val file = File(dir, "wake.json")
         var notifications = 0
-        val drafts = mutableListOf<WakeDialogDraft?>()
-        val enrollments = mutableListOf<WakeEnrollmentRequest>()
-        val dummyStandard = object : StandardWakeDetector {
-            override fun setSuppressed(suppressed: Boolean) {}
-            override fun resetWithThreshold(cutoff: Float) {}
-            override fun resetWindow(cutoff: Float) {}
-            override fun reset() {}
-            override fun feed24k(pcm: ShortArray, size: Int) = false
-            override fun feedPcm(pcm: ByteArray, sampleRateHz: Int) = false
-            override fun takePeakScore() = 0f
-            override fun takePeakWindowMean() = 0f
-            override fun close() {}
-        }
+        val assets = mapOf(
+            "melspectrogram.onnx" to byteArrayOf(1),
+            "embedding_model.onnx" to byteArrayOf(2),
+            "negatives.bin" to byteArrayOf(3),
+        )
         val engine = WakeEngine(
             store = WakeStore(file),
-            loadAsset = { ByteArray(0) },
-            standardDetectorFactory = { dummyStandard },
+            assetLoader = { name -> assets[name] ?: throw IllegalArgumentException("missing $name") },
             onLibraryChanged = { notifications++ },
-            onDialogDraftChanged = { drafts.add(it) },
-            onEnrollmentRequested = { enrollments.add(it) },
         )
 
-        // 1. One-question-at-a-time set_draft -> start_enrollment
-        val draft1 = engine.executeCommand(
-            "wakeword.set_draft",
-            JSONObject().put("mode", "new").put("wake_name", "へいくろすけ"),
+        // Asset check passes when all 3 assets exist and fails fast when one is missing
+        engine.verifyRequiredAssets()
+        val brokenEngine = WakeEngine(
+            store = WakeStore(File(dir, "other.json")),
+            assetLoader = { name -> if (name == "negatives.bin") byteArrayOf(1) else error("missing") },
         )
-        assertTrue(draft1.getBoolean("ok"))
-        assertEquals("へいくろすけ", engine.dialogDraft.value?.wakeName)
-        assertEquals("", engine.dialogDraft.value?.memberName)
+        assertThrows(IllegalStateException::class.java) { brokenEngine.verifyRequiredAssets() }
 
-        engine.executeCommand(
-            "wakeword.set_draft",
-            JSONObject().put("member_name", "パパ"),
+        // Draft commit atomically writes profile + speaker + household sounds only on commit
+        var draft = SpeakerDraft(alias = "パパ")
+        repeat(5) { idx -> draft = draft.appendUtterance(EnrolledUtterance("clip$idx", listOf("aug$idx"))) }
+        draft = draft.appendTalkClip("talk1").appendTalkClip("talk2")
+
+        // Before commit, library is untouched
+        assertTrue(engine.store.library.profiles.isEmpty())
+        val created = engine.commitNewProfile(
+            name = "へいくろすけ",
+            draft = draft,
+            newHouseholdSounds = listOf("hh1", "hh2", "hh3"),
+            replaceExisting = true,
         )
-        assertEquals("へいくろすけ", engine.dialogDraft.value?.wakeName)
-        assertEquals("パパ", engine.dialogDraft.value?.memberName)
+        assertEquals("へいくろすけ", created.name)
+        assertEquals(1, created.speakers.size)
+        assertEquals(5, created.speakers.single().clips.size)
+        assertEquals(3, engine.store.library.householdSounds.size)
 
-        val enrollAck = engine.executeCommand(
-            "wakeword.start_enrollment",
-            JSONObject().put("mode", "new"),
-        )
-        assertTrue(enrollAck.getBoolean("ok"))
-        assertEquals(1, enrollments.size)
-        assertEquals(WakeEnrollmentMode.NEW, enrollments.single().mode)
-        assertEquals("へいくろすけ", enrollments.single().wakeName)
-        assertEquals("パパ", enrollments.single().memberName)
-        assertNotNull(engine.consumePendingEnrollment(enrollments.single().id))
-        assertNull(engine.pendingEnrollment.value)
+        // Add second speaker atomically
+        var draft2 = SpeakerDraft(alias = "ママ")
+        repeat(5) { idx -> draft2 = draft2.appendUtterance(EnrolledUtterance("m$idx")) }
+        val updated = engine.commitAddedSpeaker(created.number, draft2)
+        assertEquals(2, updated.speakers.size)
 
-        // 2. Configured custom profile: status, select, 5-level sensitivity, rename, remove_member
+        // Rename, sensitivity, select, live-test state, remove speaker
         val trainedModel = CustomWakeModel.parse(sampleV2ModelJson(80))
-        engine.updateLibrary {
-            it.addModel("うちの呼び名")
-                .update(1) { p ->
-                    p.addSpeaker("パパ")
-                        .addSpeaker("ママ")
-                        .copy(model = trainedModel, threshold = 80, recommendedThreshold = 80, sensitivityLevel = 3)
-                }
+        engine.updateLibrary { lib ->
+            lib.update(created.number) { p ->
+                p.copy(model = trainedModel, threshold = 80, recommendedThreshold = 80, sensitivityLevel = 3)
+            }
         }
+        engine.selectProfile(created.number)
+        assertEquals(created.number, engine.state.value.activeProfile?.number)
 
-        val status = engine.executeCommand("wakeword.status", JSONObject())
-        assertEquals("standard", status.getString("active_mode"))
-        assertEquals("Hey Muse", status.getString("active_name"))
-        assertEquals(2, status.getJSONObject("custom").getJSONArray("members").length())
+        engine.renameProfile(created.number, "ねえくろすけ")
+        engine.renameSpeaker(created.number, 1, "お父さん")
+        assertEquals("ねえくろすけ", engine.store.library.profile(created.number).name)
+        assertEquals("お父さん", engine.store.library.profile(created.number).speaker(1).alias)
 
-        val selected = engine.executeCommand("wakeword.select", JSONObject().put("mode", "custom"))
-        assertEquals("custom", selected.getString("active_mode"))
-        assertEquals("うちの呼び名", engine.state.value.activeCustomLabel)
+        engine.setSensitivityLevel(created.number, 4)
+        assertEquals(WakeSensitivity.thresholdForLevel(80, 4), engine.store.library.profile(created.number).threshold)
 
-        val renamed = engine.executeCommand(
-            "wakeword.rename",
-            JSONObject()
-                .put("wake_name", "へいくろすけ")
-                .put("member_name", "パパ")
-                .put("new_member_name", "お父さん"),
-        )
-        assertEquals("へいくろすけ", renamed.getString("active_name"))
-        assertEquals(
-            "お父さん",
-            renamed.getJSONObject("custom").getJSONArray("members").getJSONObject(0).getString("name"),
-        )
+        engine.startLiveTest(trainedModel, 75)
+        assertTrue(engine.isLiveTestActive)
+        assertTrue(engine.isSessionActive)
+        engine.stopLiveTest()
+        assertFalse(engine.isLiveTestActive)
 
-        val sens = engine.executeCommand("wakeword.set_sensitivity", JSONObject().put("level", 4))
-        assertEquals(4, sens.getJSONObject("custom").getInt("sensitivity_level"))
-        assertEquals(WakeSensitivity.thresholdForLevel(80, 4), engine.store.library.active!!.threshold)
-
-        val invalidSens = assertThrows(WakeCommandException::class.java) {
-            engine.executeCommand("wakeword.set_sensitivity", JSONObject().put("level", 6))
-        }
-        assertEquals("invalid_params", invalidSens.code)
-
-        val removed = engine.executeCommand("wakeword.remove_member", JSONObject().put("member_name", "ママ"))
-        assertTrue(removed.getBoolean("needs_retrain"))
-        assertEquals(1, removed.getJSONObject("custom").getJSONArray("members").length())
-
-        val backToStd = engine.executeCommand("wakeword.select", JSONObject().put("mode", "standard"))
-        assertEquals("standard", backToStd.getString("active_mode"))
-        assertEquals("Hey Muse", backToStd.getString("active_name"))
-        assertTrue(notifications >= 5)
-        assertTrue(drafts.size >= 2)
+        engine.removeSpeaker(created.number, 2)
+        assertEquals(1, engine.store.library.profile(created.number).speakers.size)
+        engine.removeSpeaker(created.number, 1, removeEmptyProfile = true)
+        assertTrue(engine.store.library.profiles.isEmpty())
+        assertTrue(notifications >= 7)
 
         engine.close()
+        brokenEngine.close()
         file.delete()
+        File(dir, "other.json").delete()
         dir.delete()
     }
 }
