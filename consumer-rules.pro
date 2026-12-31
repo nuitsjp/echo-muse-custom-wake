@@ -1,0 +1,3 @@
+-keep class ai.onnxruntime.** { *; }
+-keep class jp.nuits.echomuse.customwake.NativeWakeTrainer { *; }
+-keep interface jp.nuits.echomuse.customwake.NativeEpochCallback { *; }
