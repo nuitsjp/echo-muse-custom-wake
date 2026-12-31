@@ -65,7 +65,7 @@ android {
     sourceSets["main"].assets.directories.add(noticeDir.get().asFile.absolutePath)
 
     defaultConfig {
-        minSdk = 30
+        minSdk = 28
         consumerProguardFiles("consumer-rules.pro")
     }
 

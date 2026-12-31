@@ -1,6 +1,6 @@
 # echo-muse-custom-wake
 
-On-device custom wake-word library for [Echo Muse](https://github.com/nuitsjp/echo-muse) (Amazon Echo Show 5 2nd Gen, 960×480 landscape touchscreen, Android 11+).
+On-device custom wake-word library for [Echo Muse](https://github.com/nuitsjp/echo-muse) (Amazon Echo Show 5 2nd Gen, 960×480 landscape touchscreen, Android 9+ / API 28+).
 
 Everything from voice enrollment to 4-head ensemble training and live detection runs completely on the device—no PC, local HTTP server, or cloud wake-word training service required.
 
