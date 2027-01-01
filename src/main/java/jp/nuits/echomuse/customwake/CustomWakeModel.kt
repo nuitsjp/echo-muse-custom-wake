@@ -269,20 +269,25 @@ class CustomWakeModel internal constructor(
     internal val scale: FloatArray,
     internal val heads: List<BottleneckHead>,
     internal val suffixGate: SuffixPrototypeGate? = null,
+    val trainerVersion: Int? = null,
 ) {
     init {
         require(threshold in 5..99)
         require(center.size == WAKE_CHANNELS && scale.size == WAKE_CHANNELS && scale.all { it > 0f })
         require(heads.size in 1..8)
+        require(trainerVersion == null || trainerVersion >= 1)
     }
 
     val headCount: Int get() = heads.size
+
+    /** True when this model was trained by an older (or unversioned) trainer than [CURRENT_TRAINER_VERSION]. */
+    val needsTrainerUpgrade: Boolean get() = trainerVersion != CURRENT_TRAINER_VERSION
 
     /** Stable identity of the trained ensemble weights across threshold-only copies ([withThreshold]). */
     val weightsIdentity: Any get() = heads
 
     internal fun withThreshold(newThreshold: Int): CustomWakeModel =
-        CustomWakeModel(newThreshold, center, scale, heads, suffixGate)
+        CustomWakeModel(newThreshold, center, scale, heads, suffixGate, trainerVersion)
 
     internal fun scoreNormalizedWindow(normWindow: FloatArray): Float {
         val raw = if (heads.size == 1) {
@@ -333,10 +338,16 @@ class CustomWakeModel internal constructor(
         if (suffixGate != null) {
             base.put("suffixGate", suffixGate.toJson())
         }
+        if (trainerVersion != null) {
+            base.put("trainerVersion", trainerVersion)
+        }
         return base
     }
 
     companion object {
+        /** Monotonic trainer revision written into newly trained models for automatic SDK-side upgrades. */
+        const val CURRENT_TRAINER_VERSION = 1
+
         internal fun aggregateScores(sum: Float, maxScore: Float, count: Int): Float =
             if (count >= 3) (sum - maxScore) / (count - 1) else sum / count
 
@@ -366,7 +377,14 @@ class CustomWakeModel internal constructor(
                 }
             }
             val suffixGate = json.optJSONObject("suffixGate")?.let(SuffixPrototypeGate::parse)
-            return CustomWakeModel(threshold, center, scale, heads, suffixGate)
+            val rawTrainerVer = json.opt("trainerVersion")
+            val trainerVersion = when (rawTrainerVer) {
+                null, JSONObject.NULL -> null
+                is Int -> rawTrainerVer.also { require(it >= 1) }
+                is Number -> rawTrainerVer.toInt().also { require(it >= 1 && rawTrainerVer.toDouble() == it.toDouble()) }
+                else -> throw IllegalArgumentException("Invalid trainerVersion")
+            }
+            return CustomWakeModel(threshold, center, scale, heads, suffixGate, trainerVersion)
         }
     }
 }
@@ -379,6 +397,8 @@ internal class EnsembleScorer(val model: CustomWakeModel) {
     private val hiddenScratch = FloatArray(HIDDEN_DIM)
     private var warmed = false
     private var previous = 0f
+    var latestRaw = 0f
+        private set
     var peak = 0f
         private set
     var score = 0f
@@ -386,6 +406,7 @@ internal class EnsembleScorer(val model: CustomWakeModel) {
 
     fun resetWindow() {
         previous = 0f
+        latestRaw = 0f
         peak = 0f
         score = 0f
     }
@@ -445,6 +466,7 @@ internal class EnsembleScorer(val model: CustomWakeModel) {
         } else {
             mlpRaw
         }
+        latestRaw = raw
         peak = maxOf(peak, raw)
         score = min(raw, previous)
         previous = raw

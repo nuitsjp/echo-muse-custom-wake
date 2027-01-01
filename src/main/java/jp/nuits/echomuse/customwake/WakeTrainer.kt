@@ -1935,6 +1935,7 @@ internal object WakeTrainer {
             scale = fullNorm.scale,
             heads = ensembleHeads,
             suffixGate = fullSuffixGate,
+            trainerVersion = CustomWakeModel.CURRENT_TRAINER_VERSION,
         )
         val evaluation = TrainingEvaluation(
             speakerHits = speakerMedians,
