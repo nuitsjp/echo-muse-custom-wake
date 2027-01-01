@@ -81,32 +81,40 @@ internal class BottleneckHead(
         }
     }
 
-    /** Scores a contiguous [WAKE_STEPS] * [PROJ_DIM] projected window starting at [startOffset]. */
-    fun scoreProjectedAt(projected: FloatArray, startOffset: Int): Float {
-        val hidden = b1.copyOf()
+    /** Zero-allocation scorer using a caller-owned [hiddenScratch] (`HIDDEN_DIM`) buffer. */
+    fun scoreProjectedAt(projected: FloatArray, startOffset: Int, hiddenScratch: FloatArray): Float {
+        b1.copyInto(hiddenScratch)
         for (i in 0 until PROJ_INPUTS) {
             val x = projected[startOffset + i]
             if (x == 0f) continue
             val base = i * HIDDEN_DIM
-            for (j in 0 until HIDDEN_DIM) hidden[j] += x * w1[base + j]
+            for (j in 0 until HIDDEN_DIM) hiddenScratch[j] += x * w1[base + j]
         }
         var output = b2
         for (j in 0 until HIDDEN_DIM) {
-            val h = hidden[j]
+            val h = hiddenScratch[j]
             if (h > 0f) output += h * w2[j]
         }
         return 1f / (1f + exp(-output))
     }
 
+    /** Scores a contiguous [WAKE_STEPS] * [PROJ_DIM] projected window starting at [startOffset]. */
+    fun scoreProjectedAt(projected: FloatArray, startOffset: Int): Float =
+        scoreProjectedAt(projected, startOffset, FloatArray(HIDDEN_DIM))
+
     /** Scores a contiguous [WAKE_STEPS] * [PROJ_DIM] projected window. */
     fun scoreProjected(projected: FloatArray): Float = scoreProjectedAt(projected, 0)
 
+    fun scoreProjected(projected: FloatArray, hiddenScratch: FloatArray): Float =
+        scoreProjectedAt(projected, 0, hiddenScratch)
+
     fun scoreNormalizedWindow(normWindow: FloatArray): Float {
         val projected = FloatArray(PROJ_INPUTS)
+        val scratch = FloatArray(HIDDEN_DIM)
         for (s in 0 until WAKE_STEPS) {
             projectNormalizedFrame(normWindow, s * WAKE_CHANNELS, projected, s * PROJ_DIM)
         }
-        return scoreProjected(projected)
+        return scoreProjected(projected, scratch)
     }
 
     fun toJson(): JSONObject = JSONObject()
@@ -197,10 +205,6 @@ class CustomWakeModel internal constructor(
     }
 
     companion object {
-        /**
-         * Aggregates ensemble head probabilities using upper-trimmed mean (dropping the single
-         * highest outlier head when >= 3 heads are present) to suppress single-seed false spikes.
-         */
         internal fun aggregateScores(sum: Float, maxScore: Float, count: Int): Float =
             if (count >= 3) (sum - maxScore) / (count - 1) else sum / count
 
@@ -238,6 +242,7 @@ class CustomWakeModel internal constructor(
 internal class EnsembleScorer(val model: CustomWakeModel) {
     private val normFrame = FloatArray(WAKE_CHANNELS)
     private val projected = Array(model.heads.size) { FloatArray(PROJ_INPUTS) }
+    private val hiddenScratch = FloatArray(HIDDEN_DIM)
     private var warmed = false
     private var previous = 0f
     var peak = 0f
@@ -283,7 +288,7 @@ internal class EnsembleScorer(val model: CustomWakeModel) {
         var sum = 0f
         var maxScore = -1f
         for (h in heads.indices) {
-            val s = heads[h].scoreProjected(projected[h])
+            val s = heads[h].scoreProjected(projected[h], hiddenScratch)
             sum += s
             if (s > maxScore) maxScore = s
         }

@@ -1,12 +1,14 @@
 package jp.nuits.echomuse.customwake
 
+import java.lang.ref.SoftReference
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
  * Immutable, zero-copy reader for the quantized `OWWN` v1 negative feature pack (`negatives.bin`).
  * Keeps only the raw uint8 payload (~2.7 MB) in memory instead of dequantizing or duplicating
- * overlapping windows, and uses a 96 KB per-channel normalization LUT for cache-hot access.
+ * overlapping windows, and provides both 768-byte per-channel affine normalization parameters
+ * (for native SIMD/NEON training) and a 96 KB LUT (for pure-Kotlin JVM fallback).
  */
 internal class NegativePack private constructor(
     internal val rawBytes: ByteArray,
@@ -46,6 +48,17 @@ internal class NegativePack private constructor(
         return out
     }
 
+    /** Builds compact 768-byte (96 * 2 floats) affine coefficients mapping uint8 q directly to normalized float. */
+    fun buildNormAffine(mean: FloatArray, scale: FloatArray): Pair<FloatArray, FloatArray> {
+        val normBias = FloatArray(WAKE_CHANNELS)
+        val normScale = FloatArray(WAKE_CHANNELS)
+        for (c in 0 until WAKE_CHANNELS) {
+            normBias[c] = (packOffset[c] - mean[c]) * scale[c]
+            normScale[c] = packScale[c] * scale[c]
+        }
+        return normBias to normScale
+    }
+
     /** Builds a 96 * 256 (96 KB) LUT mapping quantized uint8 channel values directly to normalized floats. */
     fun buildNormLut(mean: FloatArray, scale: FloatArray): FloatArray {
         val lut = FloatArray(WAKE_CHANNELS * 256)
@@ -73,11 +86,6 @@ internal class NegativePack private constructor(
         }
     }
 
-    /**
-     * Projects every frame of a train or val clip ONCE into [projBuf] (`steps * PROJ_DIM`) using
-     * [lut] and [head]'s shared-frame projection weights, eliminating redundant overlapping projections.
-     * Kept intentionally compact (< 16 virtual registers) so 32-bit ARMv7 ART JIT compiles cleanly.
-     */
     fun projectClipFrames(
         globalClipIndex: Int,
         lut: FloatArray,
@@ -132,7 +140,54 @@ internal class NegativePack private constructor(
     ): Int = projectClipFrames(trainClipCount + valClipIndex, lut, pw, pb, projBuf)
 
     companion object {
-        fun parse(bytes: ByteArray): NegativePack {
+        private data class CachedEntry(val size: Int, val fingerprint: Long, val pack: NegativePack)
+        private val cacheLock = Any()
+        private var cachedRef: SoftReference<CachedEntry>? = null
+
+        private fun computeFingerprint(bytes: ByteArray): Long {
+            var h = -3750763034362895579L // FNV-1a 64-bit offset basis
+            val headerEnd = minOf(bytes.size, 1536)
+            for (i in 0 until headerEnd) {
+                h = (h xor (bytes[i].toLong() and 0xFFL)) * 1099511628211L
+            }
+            val stride = maxOf(1, bytes.size / 256)
+            var idx = headerEnd
+            while (idx < bytes.size) {
+                h = (h xor (bytes[idx].toLong() and 0xFFL)) * 1099511628211L
+                idx += stride
+            }
+            return h
+        }
+
+        internal fun clearCacheForTest() {
+            synchronized(cacheLock) { cachedRef = null }
+        }
+
+        internal fun cachedOrLoad(loader: WakeAssetLoader): NegativePack {
+            synchronized(cacheLock) {
+                cachedRef?.get()?.let { return it.pack }
+            }
+            val bytes = loader.load("negatives.bin")
+            return parse(bytes, useCache = true)
+        }
+
+        fun parse(bytes: ByteArray): NegativePack = parse(bytes, useCache = true, fastIntegerStats = true)
+
+        internal fun parse(
+            bytes: ByteArray,
+            useCache: Boolean,
+            fastIntegerStats: Boolean = true,
+        ): NegativePack {
+            val fp = if (useCache && bytes.size >= 16) computeFingerprint(bytes) else 0L
+            if (useCache && bytes.size >= 16) {
+                synchronized(cacheLock) {
+                    val existing = cachedRef?.get()
+                    if (existing != null && existing.size == bytes.size && existing.fingerprint == fp) {
+                        return existing.pack
+                    }
+                }
+            }
+
             require(
                 bytes.size >= 16 &&
                     bytes[0] == 'O'.code.toByte() &&
@@ -171,25 +226,51 @@ internal class NegativePack private constructor(
             }
             require(cursor <= bytes.size) { "Truncated negative pack" }
 
-            // Precompute exact train-set channel sums and squared sums once in Double precision.
             val sum = DoubleArray(WAKE_CHANNELS)
             val sumSq = DoubleArray(WAKE_CHANNELS)
             var frames = 0L
-            for (i in 0 until trainCount) {
-                val steps = stepCounts[i]
-                var src = byteStarts[i]
-                for (s in 0 until steps) {
-                    for (c in 0 until WAKE_CHANNELS) {
-                        val q = bytes[src++].toInt() and 0xFF
-                        val v = (offset[c] + q * scale[c]).toDouble()
-                        sum[c] += v
-                        sumSq[c] += v * v
+
+            if (fastIntegerStats) {
+                val sumQ = LongArray(WAKE_CHANNELS)
+                val sumQ2 = LongArray(WAKE_CHANNELS)
+                for (i in 0 until trainCount) {
+                    val steps = stepCounts[i]
+                    var src = byteStarts[i]
+                    frames += steps
+                    for (s in 0 until steps) {
+                        for (c in 0 until WAKE_CHANNELS) {
+                            val q = bytes[src++].toLong() and 0xFFL
+                            sumQ[c] += q
+                            sumQ2[c] += q * q
+                        }
                     }
-                    frames++
+                }
+                val n = frames.toDouble()
+                for (c in 0 until WAKE_CHANNELS) {
+                    val offD = offset[c].toDouble()
+                    val scD = scale[c].toDouble()
+                    val sq = sumQ[c].toDouble()
+                    val sq2 = sumQ2[c].toDouble()
+                    sum[c] = n * offD + scD * sq
+                    sumSq[c] = n * offD * offD + 2.0 * offD * scD * sq + scD * scD * sq2
+                }
+            } else {
+                for (i in 0 until trainCount) {
+                    val steps = stepCounts[i]
+                    var src = byteStarts[i]
+                    for (s in 0 until steps) {
+                        for (c in 0 until WAKE_CHANNELS) {
+                            val q = bytes[src++].toInt() and 0xFF
+                            val v = (offset[c] + q * scale[c]).toDouble()
+                            sum[c] += v
+                            sumSq[c] += v * v
+                        }
+                        frames++
+                    }
                 }
             }
 
-            return NegativePack(
+            val parsed = NegativePack(
                 rawBytes = bytes,
                 packScale = scale,
                 packOffset = offset,
@@ -202,6 +283,12 @@ internal class NegativePack private constructor(
                 trainSum = sum,
                 trainSumSq = sumSq,
             )
+            if (useCache) {
+                synchronized(cacheLock) {
+                    cachedRef = SoftReference(CachedEntry(bytes.size, fp, parsed))
+                }
+            }
+            return parsed
         }
     }
 }

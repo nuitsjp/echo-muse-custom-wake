@@ -8,14 +8,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.Closeable
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Loads required wake-word asset files (`melspectrogram.onnx`, `embedding_model.onnx`, `negatives.bin`).
@@ -61,9 +61,6 @@ internal data class LiveTestConfig(
 /**
  * Single audio-thread session for custom wake-word feature extraction, enrollment capture,
  * continuous live testing, and standby inference.
- *
- * Host applications feed captured PCM frames on their audio thread without accessing internal
- * capture or live-test synchronization primitives directly.
  */
 class CustomWakeAudioSession internal constructor(
     private val engine: WakeEngine,
@@ -78,15 +75,31 @@ class CustomWakeAudioSession internal constructor(
     private var lastLiveHitMs = 0L
     private var lastLiveCutoff = 0
 
+    // Pre-allocated state & non-allocating block consumers for steady-state standby / live-test inference
+    private var pendingCaptureReq: CaptureRequest? = null
+    private var pendingCaptureReady = false
+    private var pendingActiveScorer: EnsembleScorer? = null
+    private var pendingCutoffFloat = 0f
+    private var pendingDetected = false
+
+    private val captureConsumer = BlockFeatureConsumer { features, energy, block16k ->
+        if (pendingCaptureReady) pendingCaptureReq?.append(features, energy, block16k)
+    }
+
+    private val scoreConsumer = BlockFeatureConsumer { features, _, _ ->
+        val sc = pendingActiveScorer
+        if (!suppressed && sc != null && sc.append(features) > pendingCutoffFloat) {
+            pendingDetected = true
+        }
+    }
+
+    internal fun currentExtractorForTest(): SpeechFeatures? = extractor
+
     fun setSuppressed(suppressed: Boolean) {
         this.suppressed = suppressed
         if (suppressed) scorer?.resetWindow()
     }
 
-    /**
-     * Selects the active custom model for standby detection (or `null` when custom standby is idle).
-     * Active enrollment capture and live testing started via [WakeEngine] automatically take precedence.
-     */
     fun selectModel(model: CustomWakeModel?, thresholdPercent: Int) {
         threshold = thresholdPercent.coerceIn(5, 99) / 100f
         if (currentModel !== model) {
@@ -112,10 +125,6 @@ class CustomWakeAudioSession internal constructor(
         lastLiveCutoff = 0
     }
 
-    /**
-     * Feeds one captured PCM chunk (preferring native 16 kHz PCM when available, otherwise 24 kHz PCM)
-     * into enrollment capture, live continuous test, or standby wake-word inference.
-     */
     fun feedPcm(
         nativePcm: ByteArray,
         nativeSampleRate: Int,
@@ -130,11 +139,17 @@ class CustomWakeAudioSession internal constructor(
                 currentCapture = capture
                 ensureExtractor().reset()
             }
-            val ready = capture.startedAtElapsedMs == 0L ||
+            pendingCaptureReq = capture
+            pendingCaptureReady = capture.startedAtElapsedMs == 0L ||
                 (captureEndElapsedMs != null && captureStartElapsedMs >= capture.startedAtElapsedMs + ENROLL_SETTLE_MS)
-            ensureExtractor().feedPcmWithBlock(nativePcm, nativeSampleRate, pcm24k) { features, energy, block16k ->
-                if (ready) capture.append(features, energy, block16k)
-            }
+            ensureExtractor().feedPcmBorrowing(
+                nativePcm = nativePcm,
+                nativeSampleRate = nativeSampleRate,
+                pcm24k = pcm24k,
+                allowSilenceSkip = false,
+                consumer = captureConsumer,
+            )
+            pendingCaptureReq = null
             return WakeDetectionResult()
         }
         if (currentCapture != null) {
@@ -152,12 +167,18 @@ class CustomWakeAudioSession internal constructor(
                 activeScorer.resetWindow()
                 lastLiveCutoff = cutoff
             }
-            var hit = false
-            ensureExtractor().feedPcmWithBlock(nativePcm, nativeSampleRate, pcm24k) { features, _, _ ->
-                if (!suppressed && activeScorer.append(features) > cutoffFloat) {
-                    hit = true
-                }
-            }
+            pendingActiveScorer = activeScorer
+            pendingCutoffFloat = cutoffFloat
+            pendingDetected = false
+            ensureExtractor().feedPcmBorrowing(
+                nativePcm = nativePcm,
+                nativeSampleRate = nativeSampleRate,
+                pcm24k = pcm24k,
+                allowSilenceSkip = false,
+                consumer = scoreConsumer,
+            )
+            val hit = pendingDetected
+            pendingActiveScorer = null
             val decision = activeScorer.score
             val peak = activeScorer.peak
             if (hit && nowElapsedMs - lastLiveHitMs >= LIVE_TEST_DEBOUNCE_MS) {
@@ -171,12 +192,18 @@ class CustomWakeAudioSession internal constructor(
 
         val standbyModel = currentModel ?: return WakeDetectionResult()
         val activeScorer = ensureScorerFor(standbyModel)
-        var detected = false
-        ensureExtractor().feedPcmWithBlock(nativePcm, nativeSampleRate, pcm24k) { features, _, _ ->
-            if (!suppressed && activeScorer.append(features) > threshold) {
-                detected = true
-            }
-        }
+        pendingActiveScorer = activeScorer
+        pendingCutoffFloat = threshold
+        pendingDetected = false
+        ensureExtractor().feedPcmBorrowing(
+            nativePcm = nativePcm,
+            nativeSampleRate = nativeSampleRate,
+            pcm24k = pcm24k,
+            allowSilenceSkip = true,
+            consumer = scoreConsumer,
+        )
+        val detected = pendingDetected
+        pendingActiveScorer = null
         return WakeDetectionResult(
             detected = detected,
             decisionScore = activeScorer.score,
@@ -184,7 +211,6 @@ class CustomWakeAudioSession internal constructor(
         )
     }
 
-    /** Convenience overload for 24 kHz 16-bit PCM short arrays. */
     fun feed24k(
         pcm: ShortArray,
         size: Int,
@@ -198,21 +224,31 @@ class CustomWakeAudioSession internal constructor(
                 currentCapture = capture
                 ensureExtractor().reset()
             }
-            val ready = capture.startedAtElapsedMs == 0L ||
+            pendingCaptureReq = capture
+            pendingCaptureReady = capture.startedAtElapsedMs == 0L ||
                 (captureEndElapsedMs != null && captureStartElapsedMs >= capture.startedAtElapsedMs + ENROLL_SETTLE_MS)
-            ensureExtractor().feedWithBlock(pcm, size) { features, energy, block16k ->
-                if (ready) capture.append(features, energy, block16k)
-            }
+            ensureExtractor().feedWithBlockBorrowing(
+                samples = pcm,
+                frames = size,
+                allowSilenceSkip = false,
+                consumer = captureConsumer,
+            )
+            pendingCaptureReq = null
             return WakeDetectionResult()
         }
         val standbyModel = currentModel ?: return WakeDetectionResult()
         val activeScorer = ensureScorerFor(standbyModel)
-        var detected = false
-        ensureExtractor().feedWithBlock(pcm, size) { features, _, _ ->
-            if (!suppressed && activeScorer.append(features) > threshold) {
-                detected = true
-            }
-        }
+        pendingActiveScorer = activeScorer
+        pendingCutoffFloat = threshold
+        pendingDetected = false
+        ensureExtractor().feedWithBlockBorrowing(
+            samples = pcm,
+            frames = size,
+            allowSilenceSkip = true,
+            consumer = scoreConsumer,
+        )
+        val detected = pendingDetected
+        pendingActiveScorer = null
         return WakeDetectionResult(
             detected = detected,
             decisionScore = activeScorer.score,
@@ -248,11 +284,7 @@ class CustomWakeAudioSession internal constructor(
 }
 
 /**
- * Headless on-device custom wake-word engine:
- * - ONNX speech feature extraction & streaming inference ([CustomWakeAudioSession])
- * - Memory-only utterance capture & multi-condition waveform augmentation
- * - C++17 ARM NEON 4-head ensemble training against bundled negative speech/noise embeddings
- * - Transaction-safe profile persistence ([WakeStore]) with zero UI or chat-protocol coupling
+ * Headless on-device custom wake-word engine.
  */
 class WakeEngine(
     val store: WakeStore,
@@ -277,7 +309,7 @@ class WakeEngine(
     private val liveTestRef = AtomicReference<LiveTestConfig?>()
     private val liveHitCounter = AtomicInteger(0)
 
-    private val augmentMutex = Mutex()
+    private val augmentLock = ReentrantLock()
     private var augmentExtractor: SpeechFeatures? = null
 
     private val _state = MutableStateFlow(snapshotState())
@@ -290,13 +322,12 @@ class WakeEngine(
     val isLiveTestActive: Boolean get() = liveTestRef.get() != null
     val isSessionActive: Boolean get() = isCaptureActive || isLiveTestActive
 
+    internal val hasActiveAugmentExtractor: Boolean
+        get() = augmentLock.withLock { augmentExtractor != null }
+
     internal fun activeCapture(): CaptureRequest? = recordingRef.get()
     internal fun activeLiveTest(): LiveTestConfig? = liveTestRef.get()
 
-    /**
-     * Fails fast if any required wake-word asset (`melspectrogram.onnx`, `embedding_model.onnx`,
-     * `negatives.bin`) is missing or unreadable from the configured [WakeAssetLoader].
-     */
     fun verifyRequiredAssets() {
         for (name in REQUIRED_ASSETS) {
             val bytes = try {
@@ -347,6 +378,7 @@ class WakeEngine(
 
     fun cancelActiveCapture(cause: Throwable? = null) {
         recordingRef.getAndSet(null)?.cancel(cause)
+        closeAugmentExtractorSync()
     }
 
     fun clearActiveSessionState() {
@@ -359,17 +391,17 @@ class WakeEngine(
         _liveTestHit.value = WakeLiveHit(count = count, score = score, timestampMs = timestampMs)
     }
 
-    suspend fun releaseAugmentResources() {
-        augmentMutex.withLock {
+    internal fun closeAugmentExtractorSync() {
+        augmentLock.withLock {
             augmentExtractor?.close()
             augmentExtractor = null
         }
     }
 
-    /**
-     * Records one positive wake-word utterance (~3.6s window) and extracts 3 multi-condition
-     * ONNX waveform variants off the audio thread, zeroing all raw PCM immediately.
-     */
+    suspend fun releaseAugmentResources() {
+        closeAugmentExtractorSync()
+    }
+
     suspend fun recordUtterance(
         timeoutMs: Long = 11_000L,
         startedAtElapsedMs: Long = elapsedRealtimeSafe(),
@@ -392,7 +424,7 @@ class WakeEngine(
             val slice = captured.slice16k
             val variants = if (slice != null) {
                 withContext(dispatcher) {
-                    augmentMutex.withLock {
+                    augmentLock.withLock {
                         val feat = augmentExtractor ?: SpeechFeatures(assetLoader::load).also { augmentExtractor = it }
                         WaveformAugmenter.extractVariants(
                             slice16k = slice,
@@ -411,7 +443,6 @@ class WakeEngine(
         }
     }
 
-    /** Records a 4.0-second negative feature clip (everyday talk, household sound, or similar phrase). */
     suspend fun recordNegativeClip(
         steps: Int = ENROLL_NEGATIVE_STEPS,
         timeoutMs: Long = 11_000L,
@@ -433,7 +464,6 @@ class WakeEngine(
         }
     }
 
-    /** Runs C++17 ARM NEON (with pure-Kotlin JVM fallback) 4-head ensemble training on device. */
     suspend fun trainOnDevice(
         modelNumber: Int,
         newName: String? = null,
@@ -445,13 +475,15 @@ class WakeEngine(
         val lib = store.library
         val profile = lib.profile(modelNumber)
         check(lib.canTrain(profile)) { "Model $modelNumber does not have enough training clips" }
+        // Free duplicate enrollment ONNX sessions immediately before allocating C++ training memory.
+        closeAugmentExtractorSync()
         _state.update { snapshotState(modelNumber, 0) }
         try {
-            val negBytes = withContext(Dispatchers.IO) { assetLoader.load("negatives.bin") }
-            return WakeTrainer.trainProfile(
+            val negPack = withContext(Dispatchers.IO) { NegativePack.cachedOrLoad(assetLoader) }
+            return WakeTrainer.trainProfileWithPack(
                 profile = profile,
                 householdSounds = lib.householdSounds,
-                negativePackBytes = negBytes,
+                negPack = negPack,
                 newName = newName ?: profile.name,
                 newAliases = newAliases,
                 dispatcher = dispatcher,
@@ -464,10 +496,6 @@ class WakeEngine(
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Typed, Transaction-Safe Persistence Operations
-    // -------------------------------------------------------------------------
-
     fun updateLibrary(change: (WakeLibrary) -> WakeLibrary): WakeLibrary {
         val updated = store.update(change)
         refreshState()
@@ -475,17 +503,13 @@ class WakeEngine(
         return updated
     }
 
-    /**
-     * Atomically creates a new profile populated with [draft] (and any newly recorded
-     * [newHouseholdSounds]). Because nothing is written until enrollment finishes, cancelling
-     * mid-enrollment preserves any existing profiles completely untouched.
-     */
     fun commitNewProfile(
         name: String,
         draft: SpeakerDraft,
         newHouseholdSounds: List<String> = emptyList(),
         replaceExisting: Boolean = false,
     ): WakeProfile {
+        closeAugmentExtractorSync()
         var createdNumber = 0
         val updated = updateLibrary { lib ->
             val withSounds = lib.appendHouseholdSounds(newHouseholdSounds)
@@ -499,15 +523,12 @@ class WakeEngine(
         return updated.profile(createdNumber)
     }
 
-    /**
-     * Atomically appends [draft] (and any newly recorded [newHouseholdSounds]) to an existing
-     * profile. Cancelling mid-enrollment leaves zero empty speaker stubs behind.
-     */
     fun commitAddedSpeaker(
         modelNumber: Int,
         draft: SpeakerDraft,
         newHouseholdSounds: List<String> = emptyList(),
     ): WakeProfile {
+        closeAugmentExtractorSync()
         val updated = updateLibrary { lib ->
             lib.appendHouseholdSounds(newHouseholdSounds)
                 .update(modelNumber) { profile -> profile.addSpeaker(draft) }
@@ -565,8 +586,7 @@ class WakeEngine(
 
     override fun close() {
         clearActiveSessionState()
-        augmentExtractor?.close()
-        augmentExtractor = null
+        closeAugmentExtractorSync()
     }
 
     companion object {
