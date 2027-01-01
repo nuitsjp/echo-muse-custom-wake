@@ -566,6 +566,23 @@ struct TrainerContext {
                 int suffFloats = (kSteps - sp.cut) * kChannels;
                 std::memcpy(dst, tmp, suffFloats * sizeof(float));
                 std::memcpy(dst + suffFloats, p + suffFloats, (kInputs - suffFloats) * sizeof(float));
+            } else if (sp.op == 8) {
+                readHandle(sp.negHandle, tmp, dst);
+                int shift = sp.cut2;
+                int cutFloats = sp.cut * kChannels;
+                std::memcpy(dst, p + shift * kChannels, cutFloats * sizeof(float));
+                std::memcpy(dst + cutFloats, tmp + cutFloats, (kInputs - cutFloats) * sizeof(float));
+            } else if (sp.op >= 10 && sp.op <= 12) {
+                readHandle(sp.negHandle, tmp, dst);
+                int shift = sp.op - 10;
+                int rem = kSteps - shift;
+                std::memcpy(dst, p + shift * kChannels, rem * kChannels * sizeof(float));
+                for (int s = rem; s < kSteps; ++s) {
+                    std::memcpy(dst + s * kChannels, p + (kSteps - 1) * kChannels, kChannels * sizeof(float));
+                }
+                int a = sp.cut * kChannels;
+                int len = std::max(0, sp.cut2 - sp.cut) * kChannels;
+                std::memcpy(dst + a, tmp + a, len * sizeof(float));
             } else {
                 readHandle(sp.negHandle, tmp, dst);
                 std::memcpy(dst, p, kInputs * sizeof(float));
@@ -580,7 +597,7 @@ struct TrainerContext {
         int startW = speakerStartIdx[speakerIdx];
         int countW = speakerCounts[speakerIdx];
         const float* a = speakerWins + (startW + rng.nextInt(countW)) * kInputs;
-        if (rng.nextFloat() < 0.15f) {
+        if (rng.nextFloat() < 0.12f) {
             std::memcpy(dst, a, kInputs * sizeof(float));
             return;
         }
@@ -596,7 +613,9 @@ struct TrainerContext {
         float mixPos = (spB != speakerIdx)
             ? (0.12f + rng.nextFloat() * 0.15f)
             : ((rng.nextFloat() < 0.5f) ? 0.0f : (rng.nextFloat() * 0.32f));
-        bool useHh = !hhHandles.empty() && (genHandles.empty() || rng.nextFloat() < 0.5f);
+        bool anyBg = !hhHandles.empty() || !genHandles.empty();
+        bool farMode = anyBg && (rng.nextFloat() < 0.34f);
+        bool useHh = !hhHandles.empty() && (genHandles.empty() || rng.nextFloat() < (farMode ? 0.35f : 0.50f));
         bool hasBg = useHh || !genHandles.empty();
         float mixBg = 0.0f;
         if (hasBg) {
@@ -604,10 +623,10 @@ struct TrainerContext {
                 ? hhHandles[rng.nextInt(static_cast<int>(hhHandles.size()))]
                 : genHandles[rng.nextInt(static_cast<int>(genHandles.size()))];
             readHandle(bgH, tmpBg, tmpAux);
-            mixBg = rng.nextFloat() * 0.22f;
+            mixBg = farMode ? (0.14f + rng.nextFloat() * 0.20f) : (rng.nextFloat() * 0.20f);
         }
-        float gain = 0.86f + rng.nextFloat() * 0.28f;
-        float noiseStd = 0.05f + rng.nextFloat() * 0.13f;
+        float gain = farMode ? (0.64f + rng.nextFloat() * 0.34f) : (0.86f + rng.nextFloat() * 0.34f);
+        float noiseStd = farMode ? (0.05f + rng.nextFloat() * 0.14f) : (0.05f + rng.nextFloat() * 0.13f);
         float oneMinusMixPos = 1.0f - mixPos;
         float oneMinusMixBg = 1.0f - mixBg;
         float wA = oneMinusMixPos * oneMinusMixBg * gain;
@@ -709,22 +728,29 @@ struct TrainerContext {
         }
         rng.state = ns;
 
-        // 50% trailing speech concatenation for one-breath commands
-        if (!speechTailHandles.empty() && rng.nextFloat() < 0.50f) {
-            int shiftLeft = (alignedSpeechEnd >= 14) ? 2 : 1;
-            int tailStart = std::max(12, std::min(14, alignedSpeechEnd - shiftLeft + 1));
-            int copySteps = std::min(kSteps - shiftLeft, tailStart);
+        if (!speechTailHandles.empty() && rng.nextFloat() < 0.30f) {
+            // One-breath command: preserve full wake trajectory including final syllable and append trailing speech at steps 13..15
+            int shiftLeft = (alignedSpeechEnd >= 14) ? (1 + rng.nextInt(2)) : 1;
+            int tailStart = std::max(13, std::min(14, alignedSpeechEnd - shiftLeft));
+            int copySteps = std::min(kSteps - shiftLeft, tailStart + 1);
             std::memmove(dst, dst + shiftLeft * kChannels, copySteps * kChannels * sizeof(float));
             uint32_t th = speechTailHandles[rng.nextInt(static_cast<int>(speechTailHandles.size()))];
-            readHandle(th, tmpBg, tmpAux);
+            readHandle(th, tmpAux, tmpBg);
             float contScale = 0.72f + rng.nextFloat() * 0.42f;
             int tailSteps = kSteps - tailStart;
             int srcStepOff = rng.nextInt(std::max(1, kSteps - tailSteps));
             for (int s = 0; s < tailSteps; ++s) {
-                const float* srcRow = tmpBg + (srcStepOff + s) * kChannels;
+                const float* srcRow = tmpAux + (srcStepOff + s) * kChannels;
                 float* dstRow = dst + (tailStart + s) * kChannels;
-                for (int c = 0; c < kChannels; ++c) {
-                    dstRow[c] = srcRow[c] * contScale + rng.nextUnitNoise() * 0.05f;
+                if (s == 0 && tailStart < copySteps) {
+                    float tailWeight = contScale * 0.60f;
+                    for (int c = 0; c < kChannels; ++c) {
+                        dstRow[c] = dstRow[c] * 0.40f + srcRow[c] * tailWeight + rng.nextUnitNoise() * 0.05f;
+                    }
+                } else {
+                    for (int c = 0; c < kChannels; ++c) {
+                        dstRow[c] = srcRow[c] * contScale + rng.nextUnitNoise() * 0.05f;
+                    }
                 }
             }
         }
@@ -1194,6 +1220,8 @@ struct TrainerContext {
         }
         for (int rep = 0; rep < 2; ++rep) {
             out.insert(out.end(), hhHandles.begin(), hhHandles.end());
+        }
+        for (int rep = 0; rep < 3; ++rep) {
             out.insert(out.end(), talkHandles.begin(), talkHandles.end());
             out.insert(out.end(), simHandles.begin(), simHandles.end());
         }
@@ -1423,6 +1451,14 @@ static jint runNativeTrainHead(
 
     int synthCores = std::min(coreCount, kMaxSynthCore);
     const auto& splicePool = !ctx.genHandles.empty() ? ctx.genHandles : ctx.hhHandles;
+    const auto& speechPool = !ctx.speechTailHandles.empty() ? ctx.speechTailHandles : splicePool;
+    auto pickSuffixSpeech = [&]() -> uint32_t {
+        if (!ctx.simHandles.empty() && ctx.rng.nextFloat() < 0.50f) {
+            return ctx.simHandles[ctx.rng.nextInt(static_cast<int>(ctx.simHandles.size()))];
+        }
+        return speechPool[ctx.rng.nextInt(static_cast<int>(speechPool.size()))];
+    };
+
     for (int idx = 0; idx < synthCores; ++idx) {
         int ci = (coreCount <= kMaxSynthCore)
             ? idx

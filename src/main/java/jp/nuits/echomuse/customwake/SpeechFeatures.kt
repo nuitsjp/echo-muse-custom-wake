@@ -2,6 +2,7 @@ package jp.nuits.echomuse.customwake
 
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtProvider
 import ai.onnxruntime.OrtSession
 import java.io.Closeable
 import java.nio.ByteBuffer
@@ -103,11 +104,18 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
     private var directCount = 0
     private var pcmShorts = ShortArray(2048)
     private val pcm = FloatArray(480 + PCM_BLOCK_16K)
-    private val mel = FloatArray(76 * 32) { 1f }
+    private val melHistory = FloatArray(MEL_HISTORY_VALUES) { 1f }
     private val reusableFeatures = FloatArray(WAKE_CHANNELS)
-    private val cachedSilenceFeatures = FloatArray(WAKE_CHANNELS)
-    private var hasSilenceFeatures = false
-    private var silentRunBlocks = 0
+    private val prevBlockMel = FloatArray(MEL_BLOCK_VALUES)
+    private val floorReferenceMel = FloatArray(MEL_BLOCK_VALUES)
+    private var hasPrevBlockMel = false
+    private var hasFloorReferenceMel = false
+    private var noiseFloorPower = 0f
+    private var elevatedStationaryBlocks = 0
+    private var recentActiveMask = 0
+    private var blocksSinceReset = 0
+    private var inDeferredStandby = false
+    private var pendingEmbeddingBlocks = 0
     internal val pcm16kRing = ShortArray(VAD_RING_SAMPLES)
     internal var pcm16kRingWritePos = 0
         private set
@@ -123,20 +131,35 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
     internal var embeddingRunCount: Long = 0L
         private set
 
-    private inner class Network(bytes: ByteArray, shape: LongArray) : Closeable {
+    private inner class Network(
+        bytes: ByteArray,
+        shape: LongArray,
+        intraThreads: Int = 1,
+        useXnnpack: Boolean = false,
+    ) : Closeable {
         private val buffer = ByteBuffer.allocateDirect(shape.fold(4L, Long::times).toInt())
             .order(ByteOrder.nativeOrder()).asFloatBuffer()
         private val session = OrtSession.SessionOptions().use { options ->
-            options.setIntraOpNumThreads(1)
             options.setInterOpNumThreads(1)
+            val enableXnnpack = useXnnpack && OrtEnvironment.getAvailableProviders().contains(OrtProvider.XNNPACK)
+            if (enableXnnpack) {
+                options.setIntraOpNumThreads(1)
+                options.addConfigEntry("session.intra_op.allow_spinning", "0")
+                options.addXnnpack(mapOf("intra_op_num_threads" to intraThreads.toString()))
+            } else {
+                options.setIntraOpNumThreads(intraThreads)
+                if (intraThreads > 1) {
+                    options.addConfigEntry("session.intra_op.allow_spinning", "0")
+                }
+            }
             env.createSession(bytes, options)
         }
         private val input = OnnxTensor.createTensor(env, buffer, shape)
         private val feed = mapOf(session.inputNames.single() to input)
 
-        fun runInto(values: FloatArray, dest: FloatArray) {
+        fun runIntoSlice(values: FloatArray, offset: Int, length: Int, dest: FloatArray) {
             buffer.rewind()
-            buffer.put(values)
+            buffer.put(values, offset, length)
             session.run(feed).use { result ->
                 (result[0] as OnnxTensor).floatBuffer.get(dest)
             }
@@ -148,6 +171,7 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
             session.run(feed).use { result ->
                 val bins = (result[0] as OnnxTensor).floatBuffer
                 val count = bins.remaining()
+                check(count == MEL_BLOCK_VALUES) { "Unexpected mel block size: $count" }
                 melRing.copyInto(melRing, 0, count)
                 for (i in melRing.size - count until melRing.size) {
                     melRing[i] = bins.get() / 10f + 2f
@@ -162,9 +186,15 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
     }
 
     init {
-        spectrum = Network(load("melspectrogram.onnx"), longArrayOf(1, pcm.size.toLong()))
+        spectrum = Network(load("melspectrogram.onnx"), longArrayOf(1, pcm.size.toLong()), intraThreads = 1)
         try {
-            embedding = Network(load("embedding_model.onnx"), longArrayOf(1, 76, 32, 1))
+            val embThreads = Runtime.getRuntime().availableProcessors().coerceIn(1, 2)
+            embedding = Network(
+                bytes = load("embedding_model.onnx"),
+                shape = longArrayOf(1, 76, 32, 1),
+                intraThreads = embThreads,
+                useXnnpack = true,
+            )
         } catch (e: Exception) {
             spectrum.close()
             throw e
@@ -175,9 +205,15 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
         resampler.reset()
         directCount = 0
         pcm.fill(0f)
-        mel.fill(1f)
-        hasSilenceFeatures = false
-        silentRunBlocks = 0
+        melHistory.fill(1f)
+        hasPrevBlockMel = false
+        hasFloorReferenceMel = false
+        noiseFloorPower = 0f
+        elevatedStationaryBlocks = 0
+        recentActiveMask = 0
+        blocksSinceReset = 0
+        inDeferredStandby = false
+        pendingEmbeddingBlocks = 0
         pcm16kRingWritePos = 0
         pcm16kRingFilled = 0
     }
@@ -187,7 +223,17 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
         embeddingRunCount = 0L
     }
 
-    internal fun stepBlock16kInto(block: FloatArray, dest: FloatArray, allowSilenceSkip: Boolean = false): Float {
+    private fun latestMelL1Diff(reference: FloatArray): Float {
+        val base = melHistory.size - MEL_BLOCK_VALUES
+        var sum = 0f
+        for (i in 0 until MEL_BLOCK_VALUES) {
+            val d = melHistory[base + i] - reference[i]
+            sum += if (d >= 0f) d else -d
+        }
+        return sum / MEL_BLOCK_VALUES
+    }
+
+    private fun updateMelAndRing(block: FloatArray): Float {
         var power = 0f
         var ringPos = pcm16kRingWritePos
         val ring = pcm16kRing
@@ -205,29 +251,94 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
 
         pcm.copyInto(pcm, 0, block.size)
         block.copyInto(pcm, 480)
-        spectrum.runMelIntoRing(pcm, mel)
+        spectrum.runMelIntoRing(pcm, melHistory)
         spectrumRunCount++
+        return meanPower
+    }
 
-        val gate = silenceSkipGatePower
-        if (allowSilenceSkip && gate > 0f && meanPower < gate) {
-            silentRunBlocks++
-            // Wait 12 blocks (960 ms > 760 ms mel receptive field) after active audio before skipping
-            if (silentRunBlocks > 12 && hasSilenceFeatures && ((silentRunBlocks - 13) and 7) != 0) {
-                cachedSilenceFeatures.copyInto(dest)
+    private fun runEmbeddingForAgeBlocks(ageBlocks: Int, dest: FloatArray) {
+        val offset = MEL_HISTORY_VALUES - MEL_WINDOW_VALUES - (ageBlocks * MEL_BLOCK_VALUES)
+        embedding.runIntoSlice(melHistory, offset, MEL_WINDOW_VALUES, dest)
+        embeddingRunCount++
+    }
+
+    private fun isStationaryQuietBlock(meanPower: Float): Boolean {
+        val prevMelL1 = if (hasPrevBlockMel) latestMelL1Diff(prevBlockMel) else Float.MAX_VALUE
+        val floorMelL1 = if (hasFloorReferenceMel) latestMelL1Diff(floorReferenceMel) else 0f
+        val melTailStart = melHistory.size - MEL_BLOCK_VALUES
+        melHistory.copyInto(prevBlockMel, 0, melTailStart, melHistory.size)
+        hasPrevBlockMel = true
+
+        val stationarySpectrum = prevMelL1 <= ADAPTIVE_MEL_L1_MAX
+        if (meanPower >= 1f) {
+            if (noiseFloorPower <= 0f) {
+                noiseFloorPower = meanPower.coerceAtMost(MAX_ADAPTIVE_FLOOR_POWER)
+                elevatedStationaryBlocks = 0
+            } else if (meanPower < noiseFloorPower) {
+                noiseFloorPower += FLOOR_DOWN_ALPHA * (meanPower - noiseFloorPower)
+                elevatedStationaryBlocks = 0
+            } else if (meanPower <= noiseFloorPower * FLOOR_RISE_POWER_RATIO && stationarySpectrum) {
+                noiseFloorPower = (noiseFloorPower + FLOOR_UP_ALPHA * (meanPower - noiseFloorPower))
+                    .coerceAtMost(MAX_ADAPTIVE_FLOOR_POWER)
+                elevatedStationaryBlocks = 0
+            } else if (stationarySpectrum && meanPower <= MAX_ADAPTIVE_SKIP_POWER) {
+                // Sustained stationary ambient elevation (e.g., autoGain boot ramp-up or fan/AC turning on):
+                // hold briefly to protect against quiet speech, then smoothly re-level to the new noise floor.
+                if (++elevatedStationaryBlocks >= FLOOR_RELEVEL_HOLD_BLOCKS) {
+                    noiseFloorPower = (noiseFloorPower + FLOOR_RELEVEL_ALPHA * (meanPower - noiseFloorPower))
+                        .coerceAtMost(MAX_ADAPTIVE_FLOOR_POWER)
+                }
+            } else {
+                elevatedStationaryBlocks = 0
+            }
+        }
+        val stationaryEnergy = noiseFloorPower > 0f &&
+            meanPower <= MAX_ADAPTIVE_SKIP_POWER &&
+            meanPower <= noiseFloorPower * ADAPTIVE_POWER_RATIO
+        if (stationarySpectrum && (stationaryEnergy || elevatedStationaryBlocks >= FLOOR_RELEVEL_HOLD_BLOCKS)) {
+            if (!hasFloorReferenceMel) {
+                melHistory.copyInto(floorReferenceMel, 0, melTailStart, melHistory.size)
+                hasFloorReferenceMel = true
+            } else {
+                val melAlpha = if (stationaryEnergy) FLOOR_MEL_ALPHA else FLOOR_RELEVEL_ALPHA
+                for (i in 0 until MEL_BLOCK_VALUES) {
+                    floorReferenceMel[i] += melAlpha * (melHistory[melTailStart + i] - floorReferenceMel[i])
+                }
+            }
+        }
+        val adaptiveQuiet = stationaryEnergy &&
+            stationarySpectrum &&
+            (!hasFloorReferenceMel || floorMelL1 <= ADAPTIVE_MEL_L1_MAX)
+
+        return meanPower < silenceSkipGatePower || adaptiveQuiet
+    }
+
+    internal fun stepBlock16kInto(block: FloatArray, dest: FloatArray, allowSilenceSkip: Boolean = false): Float {
+        val meanPower = updateMelAndRing(block)
+        blocksSinceReset++
+        if (allowSilenceSkip && silenceSkipGatePower > 0f) {
+            val quiet = isStationaryQuietBlock(meanPower)
+            recentActiveMask = ((recentActiveMask shl 1) or (if (quiet) 0 else 1)) and 0xFFFF
+            if (inDeferredStandby) {
+                if (Integer.bitCount(recentActiveMask and 0x1F) < WAKE_MIN_ACTIVE_IN_5) {
+                    return meanPower
+                }
+                inDeferredStandby = false
+            } else if (quiet &&
+                pendingEmbeddingBlocks == 0 &&
+                blocksSinceReset >= POST_ACTIVE_RUN_BLOCKS &&
+                Integer.bitCount(recentActiveMask) <= STANDBY_MAX_ACTIVE_IN_16 &&
+                (recentActiveMask and 0x3) == 0
+            ) {
+                inDeferredStandby = true
                 return meanPower
             }
-            embedding.runInto(mel, dest)
-            embeddingRunCount++
-            if (silentRunBlocks >= 12) {
-                dest.copyInto(cachedSilenceFeatures)
-                hasSilenceFeatures = true
-            }
-            return meanPower
+        } else {
+            inDeferredStandby = false
+            recentActiveMask = 0xFFFF
         }
-
-        silentRunBlocks = 0
-        embedding.runInto(mel, dest)
-        embeddingRunCount++
+        pendingEmbeddingBlocks = 0
+        runEmbeddingForAgeBlocks(0, dest)
         return meanPower
     }
 
@@ -248,8 +359,50 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
         allowSilenceSkip: Boolean,
         consumer: BlockFeatureConsumer,
     ) {
-        val energy = stepBlock16kInto(block, reusableFeatures, allowSilenceSkip = allowSilenceSkip)
-        consumer.onBlock(reusableFeatures, energy, block)
+        val meanPower = updateMelAndRing(block)
+        blocksSinceReset++
+        val gate = silenceSkipGatePower
+        if (!allowSilenceSkip || gate <= 0f) {
+            inDeferredStandby = false
+            recentActiveMask = 0xFFFF
+            pendingEmbeddingBlocks = 0
+            runEmbeddingForAgeBlocks(0, reusableFeatures)
+            consumer.onBlock(reusableFeatures, meanPower, block)
+            return
+        }
+
+        val quiet = isStationaryQuietBlock(meanPower)
+        recentActiveMask = ((recentActiveMask shl 1) or (if (quiet) 0 else 1)) and 0xFFFF
+        pendingEmbeddingBlocks = (pendingEmbeddingBlocks + 1).coerceAtMost(MAX_DEFERRED_BLOCKS)
+
+        if (inDeferredStandby) {
+            val activeIn5 = Integer.bitCount(recentActiveMask and 0x1F)
+            if (activeIn5 < WAKE_MIN_ACTIVE_IN_5) {
+                // Stay in 0 Hz embedding standby across isolated single-block clicks/keystrokes.
+                return
+            }
+            // Genuine speech/continuous sound detected: wake and replay exact 17-block mel history.
+            inDeferredStandby = false
+        } else if (quiet &&
+            pendingEmbeddingBlocks == 1 &&
+            blocksSinceReset >= POST_ACTIVE_RUN_BLOCKS &&
+            Integer.bitCount(recentActiveMask) <= STANDBY_MAX_ACTIVE_IN_16 &&
+            (recentActiveMask and 0x3) == 0
+        ) {
+            // Drained >= 1.28 s with at most isolated background ticks: enter 0 Hz embedding standby.
+            inDeferredStandby = true
+            return
+        }
+
+        // Active audio or catching up exact deferred embeddings from melHistory.
+        var steps = 0
+        while (pendingEmbeddingBlocks > 0 && steps < MAX_CATCHUP_STEPS_PER_BLOCK) {
+            val age = pendingEmbeddingBlocks - 1
+            runEmbeddingForAgeBlocks(age, reusableFeatures)
+            pendingEmbeddingBlocks--
+            steps++
+            consumer.onBlock(reusableFeatures, meanPower, block)
+        }
     }
 
     fun feed(samples: ShortArray, frames: Int, emit: (FloatArray, Float) -> Unit) {
@@ -368,5 +521,37 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
 
     companion object {
         internal const val DEFAULT_STANDBY_SILENCE_GATE_POWER = 500f
+        private const val MEL_BINS = 32
+        private const val MEL_WINDOW_FRAMES = 76
+        private const val MEL_STEP_FRAMES = 8
+        private const val MEL_BLOCK_VALUES = MEL_STEP_FRAMES * MEL_BINS
+        private const val MEL_WINDOW_VALUES = MEL_WINDOW_FRAMES * MEL_BINS
+        // 16 deferred blocks + current block = 17 exact blocks guarantees bit-identical EnsembleScorer state
+        // (16-step window for raw_t plus 1 step for previous raw_{t-1}) upon waking from standby silence.
+        private const val MAX_DEFERRED_BLOCKS = WAKE_STEPS + 1
+        private const val MEL_HISTORY_FRAMES = MEL_WINDOW_FRAMES + (MAX_DEFERRED_BLOCKS - 1) * MEL_STEP_FRAMES
+        private const val MEL_HISTORY_VALUES = MEL_HISTORY_FRAMES * MEL_BINS
+        // Drain 1.28 s (full WAKE_STEPS classifier window) after active bursts before deferring embeddings to 0 Hz.
+        private const val POST_ACTIVE_RUN_BLOCKS = 16
+        // Allow up to 2 isolated non-stationary clicks within 1.28 s when entering standby, and require
+        // >= 3 active blocks within 400 ms to wake (human wake words span >= 5-12 blocks; waking replays
+        // the exact 17-block mel history so onset accuracy stays bit-identical).
+        private const val STANDBY_MAX_ACTIVE_IN_16 = 2
+        private const val WAKE_MIN_ACTIVE_IN_5 = 3
+        // Recompute up to 4 exact embeddings per 80 ms block (~60 ms with XNNPACK-2t < 80 ms budget),
+        // catching up 17 deferred blocks within 480 ms without audio overrun or accuracy loss.
+        private const val MAX_CATCHUP_STEPS_PER_BLOCK = 4
+        // Guarded adaptive ceiling aligned with MicPcmConditioner's autoGain idle floor (~40-115 RMS).
+        // Because waking replays the exact 17-block mel history, slight onset margin never affects accuracy.
+        private const val MAX_ADAPTIVE_FLOOR_POWER = 15_000f // RMS ~122.5
+        private const val MAX_ADAPTIVE_SKIP_POWER = 22_500f // RMS 150.0
+        private const val ADAPTIVE_POWER_RATIO = 3.0f // +4.8 dB (RMS 1.73x) tolerates room-floor jitter, wakes on speech
+        private const val FLOOR_RISE_POWER_RATIO = 2.2f
+        private const val FLOOR_DOWN_ALPHA = 0.06f
+        private const val FLOOR_UP_ALPHA = 0.03f
+        private const val FLOOR_RELEVEL_HOLD_BLOCKS = 12
+        private const val FLOOR_RELEVEL_ALPHA = 0.15f
+        private const val FLOOR_MEL_ALPHA = 0.05f
+        private const val ADAPTIVE_MEL_L1_MAX = 0.65f
     }
 }

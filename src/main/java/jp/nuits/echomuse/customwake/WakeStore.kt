@@ -454,7 +454,9 @@ class WakeStore(private val file: File) {
 
     @Synchronized
     fun update(change: (WakeLibrary) -> WakeLibrary): WakeLibrary {
-        val next = change(library)
+        val current = library
+        val next = change(current)
+        if (next === current) return current
         write(next)
         return next
     }

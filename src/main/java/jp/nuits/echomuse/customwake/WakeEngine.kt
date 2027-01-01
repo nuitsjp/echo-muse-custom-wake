@@ -2,16 +2,31 @@ package jp.nuits.echomuse.customwake
 
 import android.content.Context
 import android.os.SystemClock
+import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.Closeable
 import java.io.File
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
@@ -67,7 +82,16 @@ class CustomWakeAudioSession internal constructor(
     private val assetLoader: WakeAssetLoader,
 ) : Closeable {
     private var extractor: SpeechFeatures? = null
+    @Volatile
     private var vadGate: SileroVadGate? = null
+    private var vadExecutor: ExecutorService? = null
+    private var vadSessionCancelled = AtomicBoolean(false)
+    private var specRingCopy: ShortArray? = null
+    private var speculativeFuture: Future<VadWindowSummary>? = null
+    private var speculativeBlockSeq: Long = -1L
+    private var blockSeq: Long = 0L
+    internal var speculativeVadHitCount: Long = 0L
+        private set
     private var scorer: EnsembleScorer? = null
     private var currentModel: CustomWakeModel? = null
     private var currentCapture: CaptureRequest? = null
@@ -83,6 +107,7 @@ class CustomWakeAudioSession internal constructor(
     private var pendingCaptureReady = false
     private var pendingActiveScorer: EnsembleScorer? = null
     private var pendingCutoffFloat = 0f
+    private var pendingSuppressDetection = false
     private var pendingDetected = false
 
     private val captureConsumer = BlockFeatureConsumer { features, energy, block16k ->
@@ -91,22 +116,23 @@ class CustomWakeAudioSession internal constructor(
 
     private val scoreConsumer = BlockFeatureConsumer { features, _, _ ->
         val sc = pendingActiveScorer
-        val exceeded = !suppressed && sc != null && sc.append(features) > pendingCutoffFloat
+        // Always advance the 16-step sliding window in real time so suppression/debounce never freezes old peaks.
+        val score = sc?.append(features) ?: 0f
+        val raw = sc?.latestRaw ?: 0f
+        val seq = ++blockSeq
+        val active = !suppressed && !pendingSuppressDetection && sc != null
         if (vadCooldownBlocks > 0) {
             vadCooldownBlocks--
+            invalidateSpeculativeVad()
             return@BlockFeatureConsumer
         }
-        if (exceeded && !pendingDetected) {
+        if (active && score > pendingCutoffFloat && !pendingDetected) {
             if (!vadEnabled) {
                 pendingDetected = true
             } else {
                 val ext = extractor
                 if (ext != null) {
-                    val summary = ensureVadGate().verifyRing(
-                        ring = ext.pcm16kRing,
-                        writePos = ext.pcm16kRingWritePos,
-                        filledSamples = ext.pcm16kRingFilled,
-                    )
+                    val summary = resolveVadForCurrentBlock(ext, seq)
                     if (summary.isSpeech) {
                         pendingDetected = true
                     } else {
@@ -114,15 +140,32 @@ class CustomWakeAudioSession internal constructor(
                     }
                 }
             }
+            return@BlockFeatureConsumer
+        }
+        if (active && vadEnabled && raw > pendingCutoffFloat && !pendingDetected) {
+            val ext = extractor
+            if (ext != null) {
+                scheduleSpeculativeVad(ext, seq)
+            }
         }
     }
 
     internal fun currentExtractorForTest(): SpeechFeatures? = extractor
     internal fun currentVadGateForTest(): SileroVadGate? = vadGate
 
+    private fun invalidateSpeculativeVad() {
+        // Keep speculativeFuture reference so scheduleSpeculativeVad / resolveVadForCurrentBlock
+        // never overwrite specRingCopy while an in-flight worker is still reading it.
+        speculativeBlockSeq = -1L
+    }
+
     fun setSuppressed(suppressed: Boolean) {
         this.suppressed = suppressed
-        if (suppressed) scorer?.resetWindow()
+        if (suppressed) {
+            scorer?.resetWindow()
+            vadCooldownBlocks = 0
+            invalidateSpeculativeVad()
+        }
     }
 
     fun selectModel(model: CustomWakeModel?, thresholdPercent: Int) {
@@ -130,6 +173,7 @@ class CustomWakeAudioSession internal constructor(
         if (currentModel !== model) {
             currentModel = model
             scorer = model?.let(::EnsembleScorer)
+            invalidateSpeculativeVad()
             if (model != null) {
                 ensureExtractor().reset()
             }
@@ -142,6 +186,7 @@ class CustomWakeAudioSession internal constructor(
     fun resetWindow(thresholdPercent: Int) {
         threshold = thresholdPercent.coerceIn(5, 99) / 100f
         vadCooldownBlocks = 0
+        invalidateSpeculativeVad()
         scorer?.resetWindow()
     }
 
@@ -149,8 +194,10 @@ class CustomWakeAudioSession internal constructor(
         extractor?.reset()
         scorer?.resetAll()
         currentCapture = null
+        lastLiveHitMs = 0L
         lastLiveCutoff = 0
         vadCooldownBlocks = 0
+        invalidateSpeculativeVad()
     }
 
     fun feedPcm(
@@ -195,8 +242,10 @@ class CustomWakeAudioSession internal constructor(
                 activeScorer.resetWindow()
                 lastLiveCutoff = cutoff
             }
+            val inLiveDebounce = lastLiveHitMs > 0L && nowElapsedMs - lastLiveHitMs < LIVE_TEST_DEBOUNCE_MS
             pendingActiveScorer = activeScorer
             pendingCutoffFloat = cutoffFloat
+            pendingSuppressDetection = inLiveDebounce
             pendingDetected = false
             ensureExtractor().feedPcmBorrowing(
                 nativePcm = nativePcm,
@@ -207,21 +256,30 @@ class CustomWakeAudioSession internal constructor(
             )
             val hit = pendingDetected
             pendingActiveScorer = null
+            pendingSuppressDetection = false
             val decision = activeScorer.score
             val peak = activeScorer.peak
-            if (hit && nowElapsedMs - lastLiveHitMs >= LIVE_TEST_DEBOUNCE_MS) {
+            val emittedHit = hit && !inLiveDebounce
+            if (emittedHit) {
                 lastLiveHitMs = nowElapsedMs
                 engine.emitLiveTestHit(decision, nowElapsedMs)
                 activeScorer.resetWindow()
             }
-            return WakeDetectionResult(detected = hit, decisionScore = decision, peakScore = peak)
+            val hideScore = suppressed || inLiveDebounce
+            return WakeDetectionResult(
+                detected = emittedHit,
+                decisionScore = if (hideScore) 0f else decision,
+                peakScore = if (hideScore) 0f else peak,
+            )
         }
         lastLiveCutoff = 0
+        lastLiveHitMs = 0L
 
         val standbyModel = currentModel ?: return WakeDetectionResult()
         val activeScorer = ensureScorerFor(standbyModel)
         pendingActiveScorer = activeScorer
         pendingCutoffFloat = threshold
+        pendingSuppressDetection = false
         pendingDetected = false
         ensureExtractor().feedPcmBorrowing(
             nativePcm = nativePcm,
@@ -285,22 +343,124 @@ class CustomWakeAudioSession internal constructor(
     }
 
     private fun ensureExtractor(): SpeechFeatures =
-        extractor ?: SpeechFeatures(assetLoader::load).also { extractor = it }
+        extractor ?: SpeechFeatures(assetLoader::load).also {
+            extractor = it
+            if (vadEnabled) prewarmVadGateAsync()
+        }
 
-    private fun ensureVadGate(): SileroVadGate =
+    private fun ensureVadExecutor(): ExecutorService {
+        val existing = vadExecutor
+        if (existing != null && !existing.isShutdown) return existing
+        vadSessionCancelled = AtomicBoolean(false)
+        return Executors.newSingleThreadExecutor { r ->
+            Thread(r, "customwake-vad").apply { isDaemon = true }
+        }.also { vadExecutor = it }
+    }
+
+    private fun ensureVadGateOnWorker(): SileroVadGate =
         vadGate ?: SileroVadGate(assetLoader::load).also { vadGate = it }
+
+    private fun prewarmVadGateAsync() {
+        if (vadGate != null) return
+        val exec = ensureVadExecutor()
+        val cancelled = vadSessionCancelled
+        exec.execute {
+            if (cancelled.get() || vadGate != null) return@execute
+            runCatching { ensureVadGateOnWorker() }
+        }
+    }
+
+    private fun scheduleSpeculativeVad(ext: SpeechFeatures, seq: Long) {
+        val prev = speculativeFuture
+        if (prev != null && !prev.isDone) return
+        val filled = ext.pcm16kRingFilled
+        if (filled < SileroVadGate.MIN_STRONG_CHUNKS * VAD_CHUNK_SAMPLES) return
+        val copy = specRingCopy ?: ShortArray(VAD_RING_SAMPLES).also { specRingCopy = it }
+        System.arraycopy(ext.pcm16kRing, 0, copy, 0, copy.size)
+        val writePos = ext.pcm16kRingWritePos
+        speculativeBlockSeq = seq
+        speculativeFuture = ensureVadExecutor().submit(
+            Callable {
+                ensureVadGateOnWorker().verifyRing(
+                    ring = copy,
+                    writePos = writePos,
+                    filledSamples = filled,
+                )
+            },
+        )
+    }
+
+    private fun resolveVadForCurrentBlock(ext: SpeechFeatures, seq: Long): VadWindowSummary {
+        val fut = speculativeFuture
+        val specSeq = speculativeBlockSeq
+        speculativeBlockSeq = -1L
+        if (fut != null && specSeq == seq - 1L) {
+            speculativeFuture = null
+            val spec = try {
+                fut.get()
+            } catch (_: Throwable) {
+                null
+            }
+            if (spec != null) {
+                if (spec.isSpeech) {
+                    speculativeVadHitCount++
+                    return spec
+                }
+                // One 80 ms block supplies 2.5 chunks (at most 3 across phase shift), so cooldownBlocks >= 1
+                // guarantees block seq still cannot satisfy the minimum speech chunk count.
+                if (spec.cooldownBlocks >= 1) {
+                    return spec.copy(cooldownBlocks = spec.cooldownBlocks - 1)
+                }
+            }
+        } else if (fut != null && !fut.isDone) {
+            // Wait for any stale speculative task reading specRingCopy before overwriting it.
+            runCatching { fut.get() }
+            speculativeFuture = null
+        } else {
+            speculativeFuture = null
+        }
+        val copy = specRingCopy ?: ShortArray(VAD_RING_SAMPLES).also { specRingCopy = it }
+        System.arraycopy(ext.pcm16kRing, 0, copy, 0, copy.size)
+        val writePos = ext.pcm16kRingWritePos
+        val filled = ext.pcm16kRingFilled
+        return ensureVadExecutor().submit(
+            Callable {
+                ensureVadGateOnWorker().verifyRing(
+                    ring = copy,
+                    writePos = writePos,
+                    filledSamples = filled,
+                )
+            },
+        ).get()
+    }
 
     private fun ensureScorerFor(model: CustomWakeModel): EnsembleScorer {
         val existing = scorer
         if (existing != null && existing.model === model) return existing
         ensureExtractor().reset()
         vadCooldownBlocks = 0
+        invalidateSpeculativeVad()
         return EnsembleScorer(model).also { scorer = it }
     }
 
     private fun closeExtractor() {
-        vadGate?.close()
-        vadGate = null
+        vadSessionCancelled.set(true)
+        speculativeBlockSeq = -1L
+        speculativeFuture = null
+        val exec = vadExecutor
+        vadExecutor = null
+        if (exec != null) {
+            exec.execute {
+                runCatching { vadGate?.close() }
+                vadGate = null
+            }
+            exec.shutdown()
+            runCatching { exec.awaitTermination(2L, TimeUnit.SECONDS) }
+        } else {
+            runCatching { vadGate?.close() }
+            vadGate = null
+        }
+        specRingCopy = null
         extractor?.close()
         extractor = null
         vadCooldownBlocks = 0
@@ -321,11 +481,25 @@ class CustomWakeAudioSession internal constructor(
 /**
  * Headless on-device custom wake-word engine.
  */
-class WakeEngine(
+class WakeEngine internal constructor(
     val store: WakeStore,
     private val assetLoader: WakeAssetLoader,
-    private val onLibraryChanged: () -> Unit = {},
+    private val onLibraryChanged: () -> Unit,
+    autoUpgradeModels: Boolean,
+    private val autoUpgradeDelayMs: Long,
 ) : Closeable {
+
+    constructor(
+        store: WakeStore,
+        assetLoader: WakeAssetLoader,
+        onLibraryChanged: () -> Unit = {},
+    ) : this(
+        store = store,
+        assetLoader = assetLoader,
+        onLibraryChanged = onLibraryChanged,
+        autoUpgradeModels = false,
+        autoUpgradeDelayMs = AUTO_UPGRADE_STARTUP_DELAY_MS,
+    )
 
     constructor(
         context: Context,
@@ -338,6 +512,8 @@ class WakeEngine(
             context.applicationContext.assets.open("$assetSubdir/$name").use { it.readBytes() }
         },
         onLibraryChanged = onLibraryChanged,
+        autoUpgradeModels = true,
+        autoUpgradeDelayMs = AUTO_UPGRADE_STARTUP_DELAY_MS,
     )
 
     private val recordingRef = AtomicReference<CaptureRequest?>()
@@ -348,11 +524,122 @@ class WakeEngine(
     private var augmentExtractor: SpeechFeatures? = null
     private var augmentVadGate: SileroVadGate? = null
 
+    private val upgradeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val upgradeLock = Any()
+    private var autoUpgradeJob: Job? = null
+
     private val _state = MutableStateFlow(snapshotState())
     val state: StateFlow<WakeEngineState> = _state.asStateFlow()
 
     private val _liveTestHit = MutableStateFlow<WakeLiveHit?>(null)
     val liveTestHit: StateFlow<WakeLiveHit?> = _liveTestHit.asStateFlow()
+
+    init {
+        if (autoUpgradeModels) {
+            startAutoModelUpgradeIfNeeded()
+        }
+    }
+
+    internal val isAutoUpgradeRunningForTest: Boolean
+        get() = synchronized(upgradeLock) { autoUpgradeJob?.isActive == true }
+
+    private fun trainingContentKey(profile: WakeProfile, householdSounds: List<String>): List<Any> = listOf(
+        profile.number,
+        profile.speakers.map { listOf(it.number, it.clips, it.augmentedClips, it.talkClips) },
+        profile.similarPhrases,
+        householdSounds,
+    )
+
+    private fun cancelAutoModelUpgrade() {
+        synchronized(upgradeLock) {
+            autoUpgradeJob?.cancel()
+            autoUpgradeJob = null
+        }
+    }
+
+    private fun startAutoModelUpgradeIfNeeded() {
+        if (store.loadFailed) return
+        val lib = store.library
+        val targets = lib.profiles
+            .filter { it.model != null && it.model.needsTrainerUpgrade && lib.canTrain(it) }
+            .sortedByDescending { it.number == lib.activeNumber }
+            .map { it.number }
+        if (targets.isEmpty()) return
+        synchronized(upgradeLock) {
+            if (autoUpgradeJob?.isActive == true) return
+            autoUpgradeJob = upgradeScope.launch {
+                try {
+                    if (autoUpgradeDelayMs > 0L) delay(autoUpgradeDelayMs)
+                    for (modelNumber in targets) {
+                        ensureActive()
+                        if (isCaptureActive || store.loadFailed) break
+                        val curLib = store.library
+                        val profile = curLib.profileOrNull(modelNumber) ?: continue
+                        val existingModel = profile.model ?: continue
+                        if (!existingModel.needsTrainerUpgrade || !curLib.canTrain(profile)) continue
+                        val snapshotKey = trainingContentKey(profile, curLib.householdSounds)
+                        val negPack = withContext(Dispatchers.IO) { NegativePack.cachedOrLoad(assetLoader) }
+                        ensureActive()
+                        val candidate = WakeTrainer.trainProfileWithPack(
+                            profile = profile,
+                            householdSounds = curLib.householdSounds,
+                            negPack = negPack,
+                            newName = profile.name,
+                            dispatcher = Dispatchers.Default,
+                        )
+                        ensureActive()
+                        var applied = false
+                        var appliedCutoff = 0
+                        var appliedLevel = 0
+                        store.update { latestLib ->
+                            val latest = latestLib.profileOrNull(modelNumber) ?: return@update latestLib
+                            val latestModel = latest.model ?: return@update latestLib
+                            if (!latestModel.needsTrainerUpgrade) return@update latestLib
+                            if (trainingContentKey(latest, latestLib.householdSounds) != snapshotKey) {
+                                return@update latestLib
+                            }
+                            val level = latest.sensitivityLevel
+                                .coerceIn(WakeSensitivity.MIN_LEVEL, WakeSensitivity.MAX_LEVEL)
+                            val cutoff = WakeSensitivity.thresholdForLevel(
+                                candidate.evaluation.recommendedThreshold,
+                                level,
+                            )
+                            appliedCutoff = cutoff
+                            appliedLevel = level
+                            applied = true
+                            latestLib.applyCandidate(
+                                candidate = candidate.copy(name = latest.name, aliases = emptyMap()),
+                                cutoff = cutoff,
+                                sensitivityLevel = level,
+                                select = latestLib.activeNumber == modelNumber,
+                            )
+                        }
+                        if (applied) {
+                            refreshState()
+                            onLibraryChanged()
+                            runCatching {
+                                Log.i(
+                                    "CustomWake",
+                                    "Auto-upgraded model=$modelNumber to trainerVersion=${CustomWakeModel.CURRENT_TRAINER_VERSION} " +
+                                        "(threshold=$appliedCutoff level=$appliedLevel)",
+                                )
+                            }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    runCatching { Log.w("CustomWake", "Auto model upgrade skipped: ${t.message}") }
+                } finally {
+                    synchronized(upgradeLock) {
+                        if (autoUpgradeJob === coroutineContext[Job]) {
+                            autoUpgradeJob = null
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     val isCaptureActive: Boolean get() = recordingRef.get() != null
     val isLiveTestActive: Boolean get() = liveTestRef.get() != null
@@ -459,6 +746,7 @@ class WakeEngine(
         requireSpeechVad: Boolean = true,
         onStart: () -> Unit = {},
     ): EnrolledUtterance {
+        cancelAutoModelUpgrade()
         val request = CaptureRequest(
             negative = false,
             totalSteps = ENROLL_POSITIVE_STEPS,
@@ -506,6 +794,7 @@ class WakeEngine(
         startedAtElapsedMs: Long = elapsedRealtimeSafe(),
         onStart: () -> Unit = {},
     ): String {
+        cancelAutoModelUpgrade()
         val request = CaptureRequest(
             negative = true,
             totalSteps = steps,
@@ -532,6 +821,7 @@ class WakeEngine(
         val lib = store.library
         val profile = lib.profile(modelNumber)
         check(lib.canTrain(profile)) { "Model $modelNumber does not have enough training clips" }
+        cancelAutoModelUpgrade()
         // Free duplicate enrollment ONNX sessions immediately before allocating C++ training memory.
         closeAugmentExtractorSync()
         _state.update { snapshotState(modelNumber, 0) }
@@ -643,11 +933,15 @@ class WakeEngine(
     }
 
     override fun close() {
+        cancelAutoModelUpgrade()
+        upgradeScope.cancel()
         clearActiveSessionState()
         closeAugmentExtractorSync()
     }
 
     companion object {
+        private const val AUTO_UPGRADE_STARTUP_DELAY_MS = 3_000L
+
         val REQUIRED_ASSETS: List<String> = listOf(
             "melspectrogram.onnx",
             "embedding_model.onnx",
