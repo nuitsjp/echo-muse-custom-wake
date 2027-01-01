@@ -159,6 +159,9 @@ class CustomWakeModel internal constructor(
 
     val headCount: Int get() = heads.size
 
+    /** Stable identity of the trained ensemble weights across threshold-only copies ([withThreshold]). */
+    val weightsIdentity: Any get() = heads
+
     internal fun withThreshold(newThreshold: Int): CustomWakeModel =
         CustomWakeModel(newThreshold, center, scale, heads)
 
