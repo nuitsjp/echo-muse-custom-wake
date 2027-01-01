@@ -170,6 +170,7 @@ internal object WakeTrainer {
 
     private class AlignedData(
         val bySpeaker: List<List<FloatArray>>,
+        val coreBySpeaker: List<List<FloatArray>>,
         val core: List<FloatArray>,
         val alignedSpeechEnd: Int,
     )
@@ -234,12 +235,17 @@ internal object WakeTrainer {
             if (stepEnergy[s] >= activeCutoff) lastActive = s
         }
         val centroid = if (total > 0.0) weighted / total else timelineLen * 0.5
-        val globalOffset = (centroid - 9.0).roundToInt()
-        val alignedSpeechEnd = (lastActive - globalOffset).coerceIn(10, 14)
+        val globalOffset = (centroid - 8.5).roundToInt().coerceIn(0, (timelineLen - WAKE_STEPS).coerceAtLeast(0))
+        val alignedSpeechEnd = (lastActive - globalOffset).coerceIn(10, 15)
 
         val bySpeaker = List(speakerNormClips.size) { ArrayList<FloatArray>() }
+        val coreBySpeaker = List(speakerNormClips.size) { ArrayList<FloatArray>() }
         val core = ArrayList<FloatArray>(flat.size)
-        val jitters = intArrayOf(-1, 0, 1)
+        val jitters = if (timelineLen - globalOffset >= WAKE_STEPS + 2) {
+            intArrayOf(-1, 0, 1, 2)
+        } else {
+            intArrayOf(-1, 0, 1)
+        }
         for (idx in flat.indices) {
             val item = flat[idx]
             val sh = shifts[idx]
@@ -255,10 +261,70 @@ internal object WakeTrainer {
                     }
                 }
                 bySpeaker[item.speakerIdx].add(win)
-                if (jitter == 0) core.add(win)
+                if (jitter == 0) {
+                    core.add(win)
+                    coreBySpeaker[item.speakerIdx].add(win)
+                }
             }
         }
-        return AlignedData(bySpeaker, core, alignedSpeechEnd)
+        return AlignedData(bySpeaker, coreBySpeaker, core, alignedSpeechEnd)
+    }
+
+    private fun buildSuffixPrototypeGate(aligned: AlignedData, bgFrame: FloatArray): SuffixPrototypeGate {
+        val protoLen = 3
+        val protoEnd = aligned.alignedSpeechEnd.coerceIn(10, 14)
+        val protoStart = (protoEnd - protoLen + 1).coerceIn(7, WAKE_STEPS - protoLen)
+        val vecLen = protoLen * WAKE_CHANNELS
+
+        var bgNormSq = 0.0
+        for (c in 0 until WAKE_CHANNELS) bgNormSq += bgFrame[c].toDouble() * bgFrame[c].toDouble()
+        val bgUnit = if (bgNormSq > 1e-4) {
+            val invBg = 1.0 / sqrt(bgNormSq)
+            FloatArray(WAKE_CHANNELS) { c -> (bgFrame[c] * invBg).toFloat() }
+        } else {
+            FloatArray(WAKE_CHANNELS)
+        }
+
+        val prototypes = ArrayList<FloatArray>(aligned.coreBySpeaker.size)
+        var totalClipNormSq = 0.0
+        var totalClips = 0
+        val orthStep = FloatArray(WAKE_CHANNELS)
+        for (spCore in aligned.coreBySpeaker) {
+            if (spCore.isEmpty()) continue
+            val meanVec = DoubleArray(vecLen)
+            for (win in spCore) {
+                var clipSq = 0.0
+                for (s in 0 until protoLen) {
+                    val wb = (protoStart + s) * WAKE_CHANNELS
+                    var dotB = 0.0
+                    for (c in 0 until WAKE_CHANNELS) dotB += win[wb + c].toDouble() * bgUnit[c].toDouble()
+                    val proj = dotB.toFloat()
+                    val pb = s * WAKE_CHANNELS
+                    for (c in 0 until WAKE_CHANNELS) {
+                        val d = (win[wb + c] - proj * bgUnit[c]).toDouble()
+                        orthStep[c] = d.toFloat()
+                        meanVec[pb + c] += d
+                        clipSq += d * d
+                    }
+                }
+                totalClipNormSq += clipSq
+                totalClips++
+            }
+            var normSq = 0.0
+            for (i in 0 until vecLen) normSq += meanVec[i] * meanVec[i]
+            val invNorm = 1.0 / sqrt(normSq.coerceAtLeast(1e-8))
+            prototypes.add(FloatArray(vecLen) { i -> (meanVec[i] * invNorm).toFloat() })
+        }
+        val meanNormSq = (totalClipNormSq / totalClips.coerceAtLeast(1)).toFloat()
+        return SuffixPrototypeGate(
+            bgUnit = bgUnit,
+            protoStart = protoStart,
+            protoLen = protoLen,
+            regSq = (meanNormSq * 0.14f).coerceAtLeast(1e-3f),
+            lowCos = 0.23f,
+            highCos = 0.46f,
+            prototypes = prototypes,
+        )
     }
 
     private class SynthSpec(
@@ -332,6 +398,30 @@ internal object WakeTrainer {
                             val suffIdx = (WAKE_STEPS - spec.cut) * WAKE_CHANNELS
                             tmpNeg.copyInto(dst, 0, 0, suffIdx)
                             p.copyInto(dst, suffIdx, suffIdx, WAKE_INPUTS)
+                        }
+                        8 -> {
+                            readHandle(spec.negHandle, tmpNeg, dst)
+                            val shiftFloats = spec.cut2 * WAKE_CHANNELS
+                            val cutFloats = spec.cut * WAKE_CHANNELS
+                            p.copyInto(dst, 0, shiftFloats, shiftFloats + cutFloats)
+                            tmpNeg.copyInto(dst, cutFloats, cutFloats, WAKE_INPUTS)
+                        }
+                        in 10..12 -> {
+                            readHandle(spec.negHandle, tmpNeg, dst)
+                            val shift = spec.op - 10
+                            val rem = WAKE_STEPS - shift
+                            p.copyInto(dst, 0, shift * WAKE_CHANNELS, WAKE_INPUTS)
+                            for (s in rem until WAKE_STEPS) {
+                                p.copyInto(
+                                    dst,
+                                    s * WAKE_CHANNELS,
+                                    (WAKE_STEPS - 1) * WAKE_CHANNELS,
+                                    WAKE_INPUTS,
+                                )
+                            }
+                            val startIdx = spec.cut * WAKE_CHANNELS
+                            val endIdx = max(spec.cut, spec.cut2) * WAKE_CHANNELS
+                            tmpNeg.copyInto(dst, startIdx, startIdx, endIdx)
                         }
                         else -> {
                             readHandle(spec.negHandle, tmpNeg, dst)
@@ -418,7 +508,13 @@ internal object WakeTrainer {
             List(MAX_SYNTH_CORE) { idx -> corePos[(idx * step).toInt().coerceIn(0, corePos.lastIndex)] }
         }
         val splicePool = if (genHandles.isNotEmpty()) genHandles else hhHandles
-        val synthSpecs = ArrayList<SynthSpec>(selectedCore.size * 17)
+        val speechPool = if (speechTailHandles.isNotEmpty()) speechTailHandles else splicePool
+        fun pickSuffixSpeech(): Int = if (simHandles.isNotEmpty() && rng.nextFloat() < 0.50f) {
+            simHandles[rng.nextInt(simHandles.size)]
+        } else {
+            speechPool[rng.nextInt(speechPool.size)]
+        }
+        val synthSpecs = ArrayList<SynthSpec>(selectedCore.size * 22)
         for (ci in selectedCore.indices) {
             synthSpecs.add(SynthSpec(0, ci, 0, 0))
             for (op in 1..4) synthSpecs.add(SynthSpec(op, ci, 0, 0))
@@ -473,7 +569,7 @@ internal object WakeTrainer {
     ) {
         val wins = bySpeaker[speakerIdx]
         val a = wins[rng.nextInt(wins.size)]
-        if (rng.nextFloat() < 0.15f) {
+        if (rng.nextFloat() < 0.12f) {
             a.copyInto(dst)
             return
         }
@@ -493,7 +589,10 @@ internal object WakeTrainer {
         } else {
             rng.nextFloat() * 0.32f
         }
-        val useHh = negPool.hhHandles.isNotEmpty() && (negPool.genHandles.isEmpty() || rng.nextFloat() < 0.5f)
+        val anyBg = negPool.hhHandles.isNotEmpty() || negPool.genHandles.isNotEmpty()
+        val farMode = anyBg && rng.nextFloat() < 0.34f
+        val useHh = negPool.hhHandles.isNotEmpty() &&
+            (negPool.genHandles.isEmpty() || rng.nextFloat() < if (farMode) 0.35f else 0.50f)
         val hasBg = useHh || negPool.genHandles.isNotEmpty()
         val mixBg = if (hasBg) {
             val bgHandle = if (useHh) {
@@ -502,12 +601,12 @@ internal object WakeTrainer {
                 negPool.genHandles[rng.nextInt(negPool.genHandles.size)]
             }
             negPool.readHandle(bgHandle, tmpBg, tmpShift)
-            rng.nextFloat() * 0.22f
+            if (farMode) 0.14f + rng.nextFloat() * 0.20f else rng.nextFloat() * 0.20f
         } else {
             0f
         }
-        val gain = 0.86f + rng.nextFloat() * 0.28f
-        val noiseStd = 0.05f + rng.nextFloat() * 0.13f
+        val gain = if (farMode) 0.64f + rng.nextFloat() * 0.34f else 0.86f + rng.nextFloat() * 0.34f
+        val noiseStd = if (farMode) 0.05f + rng.nextFloat() * 0.14f else 0.05f + rng.nextFloat() * 0.13f
 
         if (stretch) {
             val center = (WAKE_STEPS - 1) * 0.5f
@@ -551,21 +650,28 @@ internal object WakeTrainer {
             }
         }
 
-        if (negPool.speechTailHandles.isNotEmpty() && rng.nextFloat() < 0.50f) {
-            val shiftLeft = if (alignedSpeechEnd >= 14) 2 else 1
-            val tailStart = (alignedSpeechEnd - shiftLeft + 1).coerceIn(12, 14)
-            val copyEnd = min(WAKE_STEPS, shiftLeft + tailStart)
+        if (negPool.speechTailHandles.isNotEmpty() && rng.nextFloat() < 0.30f) {
+            val shiftLeft = if (alignedSpeechEnd >= 14) (1 + rng.nextInt(2)) else 1
+            val tailStart = (alignedSpeechEnd - shiftLeft).coerceIn(13, 14)
+            val copyEnd = min(WAKE_STEPS, shiftLeft + tailStart + 1)
             dst.copyInto(dst, 0, shiftLeft * WAKE_CHANNELS, copyEnd * WAKE_CHANNELS)
             val tailHandle = negPool.speechTailHandles[rng.nextInt(negPool.speechTailHandles.size)]
-            negPool.readHandle(tailHandle, tmpBg, tmpShift)
+            negPool.readHandle(tailHandle, tmpShift, tmpBg)
             val contScale = 0.72f + rng.nextFloat() * 0.42f
             val tailSteps = WAKE_STEPS - tailStart
             val srcStepOffset = rng.nextInt((WAKE_STEPS - tailSteps).coerceAtLeast(1))
             for (s in 0 until tailSteps) {
                 val srcBase = (srcStepOffset + s) * WAKE_CHANNELS
                 val dstBase = (tailStart + s) * WAKE_CHANNELS
-                for (c in 0 until WAKE_CHANNELS) {
-                    dst[dstBase + c] = tmpBg[srcBase + c] * contScale + rng.nextUnitNoise() * 0.05f
+                if (s == 0 && shiftLeft + tailStart < copyEnd) {
+                    val tailWeight = contScale * 0.60f
+                    for (c in 0 until WAKE_CHANNELS) {
+                        dst[dstBase + c] = dst[dstBase + c] * 0.40f + tmpShift[srcBase + c] * tailWeight + rng.nextUnitNoise() * 0.05f
+                    }
+                } else {
+                    for (c in 0 until WAKE_CHANNELS) {
+                        dst[dstBase + c] = tmpShift[srcBase + c] * contScale + rng.nextUnitNoise() * 0.05f
+                    }
                 }
             }
         }
@@ -1056,8 +1162,9 @@ internal object WakeTrainer {
             invBc1: Float,
             invBc2: Float,
             decay: Float,
+            fromIndex: Int = 0,
         ) {
-            for (i in p.indices) {
+            for (i in fromIndex until p.size) {
                 val gi = g[i]
                 val mi = 0.9f * m[i] + 0.1f * gi
                 val vi = 0.999f * v[i] + 0.001f * gi * gi
@@ -1375,6 +1482,7 @@ internal object WakeTrainer {
         mean: FloatArray,
         scale: FloatArray,
         heads: List<BottleneckHead>,
+        suffixGate: SuffixPrototypeGate? = null,
     ): Float {
         val steps = clip.size / WAKE_CHANNELS
         if (steps < WAKE_STEPS) return 0f
@@ -1400,7 +1508,12 @@ internal object WakeTrainer {
                 sum += s
                 if (s > maxScore) maxScore = s
             }
-            val raw = CustomWakeModel.aggregateScores(sum, maxScore, heads.size)
+            val mlpRaw = CustomWakeModel.aggregateScores(sum, maxScore, heads.size)
+            val raw = if (suffixGate != null && mlpRaw > 0.02f) {
+                mlpRaw * suffixGate.multiplierForNormalized(norm, w)
+            } else {
+                mlpRaw
+            }
             if (numWins == 1) return raw
             if (w > 0) best = max(best, min(prev, raw))
             prev = raw
@@ -1632,17 +1745,18 @@ internal object WakeTrainer {
                     }
 
                     val padBg = trainHousehold.first()
+                    val foldGate = buildSuffixPrototypeGate(foldPrep.aligned, foldPrep.bgFrame)
                     val singleList = listOf(cvHead)
                     val spScores = valSpeakerClips.mapValues { (_, clips) ->
                         clips.map { c ->
-                            scoreClipPairwise(padPositiveClip(c, padBg, 5), foldNorm.mean, foldNorm.scale, singleList)
+                            scoreClipPairwise(padPositiveClip(c, padBg, 5), foldNorm.mean, foldNorm.scale, singleList, foldGate)
                         }
                     }
                     val hhScore = valHousehold?.let {
-                        scoreClipPairwise(it, foldNorm.mean, foldNorm.scale, singleList)
+                        scoreClipPairwise(it, foldNorm.mean, foldNorm.scale, singleList, foldGate)
                     }
                     val tkScores = valTalks.map {
-                        scoreClipPairwise(it, foldNorm.mean, foldNorm.scale, singleList)
+                        scoreClipPairwise(it, foldNorm.mean, foldNorm.scale, singleList, foldGate)
                     }
 
                     // Warm-start fine-tune each fold's CV head onto 100% pre-aligned data in a single wave
@@ -1727,9 +1841,15 @@ internal object WakeTrainer {
             speakerMedians[sp.number] = mid
         }
         allOutHits.sort()
-        val householdMax = foldResults.mapNotNull { it.householdScore }.maxOrNull() ?: 0f
+        fun upperTrimmedCvBound(scores: List<Float>): Float? {
+            if (scores.isEmpty()) return null
+            if (scores.size < 3 || ensembleHeads.size < 3) return scores.maxOrNull()
+            val desc = scores.sortedDescending()
+            return (desc[0] + 2f * desc[1]) / 3f
+        }
+        val householdMax = upperTrimmedCvBound(foldResults.mapNotNull { it.householdScore }) ?: 0f
         val allTalkScores = foldResults.flatMap { it.talkScores }
-        val talkMax = allTalkScores.maxOrNull()
+        val talkMax = upperTrimmedCvBound(allTalkScores)
 
         val genericScores = FloatArray(negPack.valClipCount)
         if (useNative) {
@@ -1761,8 +1881,10 @@ internal object WakeTrainer {
             genericMax
         }
 
+        val fullSuffixGate = buildSuffixPrototypeGate(sharedFullPrep.aligned, sharedFullPrep.bgFrame)
+
         val similarMax = if (decodedSimilar.isNotEmpty()) {
-            decodedSimilar.maxOf { scoreClipPairwise(it, fullNorm.mean, fullNorm.scale, ensembleHeads) }
+            decodedSimilar.maxOf { scoreClipPairwise(it, fullNorm.mean, fullNorm.scale, ensembleHeads, fullSuffixGate) }
         } else {
             null
         }
@@ -1783,7 +1905,7 @@ internal object WakeTrainer {
             ceil((similarMax ?: 0f) * 100f).toInt() + 5,
             ceil(genericP95 * 100f).toInt() + 8,
         )
-        val target = if (familyCutoff >= negFloor) min(familyCutoff, 85) else negFloor
+        val target = if (familyCutoff >= negFloor) min(familyCutoff, 75) else negFloor
         val threshold = target.coerceIn(max(50, negFloor.coerceAtMost(93)), 95)
 
         val warning = when {
@@ -1812,6 +1934,7 @@ internal object WakeTrainer {
             center = fullNorm.mean,
             scale = fullNorm.scale,
             heads = ensembleHeads,
+            suffixGate = fullSuffixGate,
         )
         val evaluation = TrainingEvaluation(
             speakerHits = speakerMedians,

@@ -7,6 +7,7 @@ import java.nio.ByteOrder
 import java.util.Base64
 import kotlin.math.exp
 import kotlin.math.min
+import kotlin.math.sqrt
 
 internal const val WAKE_CHANNELS = 96
 internal const val WAKE_STEPS = 16
@@ -144,12 +145,130 @@ internal class BottleneckHead(
     }
 }
 
+internal class SuffixPrototypeGate(
+    val bgUnit: FloatArray,
+    val protoStart: Int,
+    val protoLen: Int,
+    val regSq: Float,
+    val lowCos: Float,
+    val highCos: Float,
+    val prototypes: List<FloatArray>,
+) {
+    private val vecLen = protoLen * WAKE_CHANNELS
+    val minSearchStart: Int = (protoStart - 2).coerceAtLeast(8)
+    val maxSearchStart: Int = (protoStart + 1).coerceAtMost(WAKE_STEPS - protoLen)
+
+    init {
+        require(
+            bgUnit.size == WAKE_CHANNELS &&
+                protoLen in 2..6 &&
+                protoStart in 6..(WAKE_STEPS - protoLen) &&
+                regSq >= 0f &&
+                regSq.isFinite() &&
+                lowCos.isFinite() &&
+                highCos.isFinite() &&
+                highCos > lowCos &&
+                prototypes.isNotEmpty() &&
+                prototypes.all { it.size == vecLen },
+        )
+    }
+
+    fun projectFrameOrthogonal(normFrame: FloatArray, srcOffset: Int, dest: FloatArray, destOffset: Int) {
+        var dotB = 0.0
+        for (c in 0 until WAKE_CHANNELS) {
+            dotB += normFrame[srcOffset + c].toDouble() * bgUnit[c].toDouble()
+        }
+        val proj = dotB.toFloat()
+        for (c in 0 until WAKE_CHANNELS) {
+            dest[destOffset + c] = normFrame[srcOffset + c] - proj * bgUnit[c]
+        }
+    }
+
+    fun maxSimilarityOrth(orthWindow: FloatArray): Float {
+        var best = -1f
+        for (u in minSearchStart..maxSearchStart) {
+            var normSq = regSq.toDouble()
+            val winBase = u * WAKE_CHANNELS
+            for (i in 0 until vecLen) {
+                val d = orthWindow[winBase + i].toDouble()
+                normSq += d * d
+            }
+            val invDenom = 1.0 / sqrt(normSq.coerceAtLeast(1e-8))
+            for (p in prototypes) {
+                var dot = 0.0
+                for (i in 0 until vecLen) {
+                    dot += orthWindow[winBase + i].toDouble() * p[i].toDouble()
+                }
+                val sim = (dot * invDenom).toFloat()
+                if (sim > best) best = sim
+            }
+        }
+        return best
+    }
+
+    fun multiplierForOrth(orthWindow: FloatArray): Float {
+        val sim = maxSimilarityOrth(orthWindow)
+        return ((sim - lowCos) / (highCos - lowCos)).coerceIn(0f, 1f)
+    }
+
+    fun multiplierForNormalized(normFrames: FloatArray, startStepOffset: Int = 0): Float {
+        val orthStep = FloatArray(WAKE_CHANNELS)
+        val orthWin = FloatArray(WAKE_INPUTS)
+        for (s in minSearchStart..(maxSearchStart + protoLen - 1)) {
+            projectFrameOrthogonal(normFrames, (startStepOffset + s) * WAKE_CHANNELS, orthStep, 0)
+            orthStep.copyInto(orthWin, s * WAKE_CHANNELS)
+        }
+        return multiplierForOrth(orthWin)
+    }
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("protoStart", protoStart)
+        .put("protoLen", protoLen)
+        .put("regSq", regSq.toDouble())
+        .put("lowCos", lowCos.toDouble())
+        .put("highCos", highCos.toDouble())
+        .put("bg", bgUnit.packedBase64())
+        .put("protos", JSONArray(prototypes.map { it.packedBase64() }))
+
+    companion object {
+        fun parse(json: JSONObject): SuffixPrototypeGate {
+            val protoStart = json.getInt("protoStart")
+            val protoLen = json.getInt("protoLen")
+            require(protoLen in 2..6)
+            val regSq = json.getDouble("regSq").toFloat()
+            val lowCos = json.getDouble("lowCos").toFloat()
+            val highCos = json.getDouble("highCos").toFloat()
+            val bgEncoded = json.opt("bg")
+            require(bgEncoded is String)
+            val bg = bgEncoded.unpackFloats(WAKE_CHANNELS)
+            val arr = json.optJSONArray("protos")
+            require(arr != null && arr.length() in 1..32)
+            val vecLen = protoLen * WAKE_CHANNELS
+            val protos = List(arr.length()) { idx ->
+                val enc = arr.opt(idx)
+                require(enc is String)
+                enc.unpackFloats(vecLen)
+            }
+            return SuffixPrototypeGate(
+                bgUnit = bg,
+                protoStart = protoStart,
+                protoLen = protoLen,
+                regSq = regSq,
+                lowCos = lowCos,
+                highCos = highCos,
+                prototypes = protos,
+            )
+        }
+    }
+}
+
 /** Opaque trained on-device wake-word ensemble model. */
 class CustomWakeModel internal constructor(
     val threshold: Int,
     internal val center: FloatArray,
     internal val scale: FloatArray,
     internal val heads: List<BottleneckHead>,
+    internal val suffixGate: SuffixPrototypeGate? = null,
 ) {
     init {
         require(threshold in 5..99)
@@ -163,18 +282,23 @@ class CustomWakeModel internal constructor(
     val weightsIdentity: Any get() = heads
 
     internal fun withThreshold(newThreshold: Int): CustomWakeModel =
-        CustomWakeModel(newThreshold, center, scale, heads)
+        CustomWakeModel(newThreshold, center, scale, heads, suffixGate)
 
     internal fun scoreNormalizedWindow(normWindow: FloatArray): Float {
-        if (heads.size == 1) return heads[0].scoreNormalizedWindow(normWindow)
-        var sum = 0f
-        var maxScore = -1f
-        for (head in heads) {
-            val s = head.scoreNormalizedWindow(normWindow)
-            sum += s
-            if (s > maxScore) maxScore = s
+        val raw = if (heads.size == 1) {
+            heads[0].scoreNormalizedWindow(normWindow)
+        } else {
+            var sum = 0f
+            var maxScore = -1f
+            for (head in heads) {
+                val s = head.scoreNormalizedWindow(normWindow)
+                sum += s
+                if (s > maxScore) maxScore = s
+            }
+            aggregateScores(sum, maxScore, heads.size)
         }
-        return aggregateScores(sum, maxScore, heads.size)
+        val gate = suffixGate
+        return if (gate != null && raw > 0.02f) raw * gate.multiplierForNormalized(normWindow) else raw
     }
 
     internal fun score(features: FloatArray): Float {
@@ -190,21 +314,26 @@ class CustomWakeModel internal constructor(
     }
 
     internal fun toJson(): JSONObject {
-        if (heads.size == 1) {
-            return heads.single().toJson()
+        val base = if (heads.size == 1) {
+            heads.single().toJson()
                 .put("version", MODEL_VERSION_SINGLE)
                 .put("extractor", WAKE_EXTRACTOR)
                 .put("threshold", threshold)
                 .put("center", center.packedBase64())
                 .put("scale", scale.packedBase64())
+        } else {
+            JSONObject()
+                .put("version", MODEL_VERSION_ENSEMBLE)
+                .put("extractor", WAKE_EXTRACTOR)
+                .put("threshold", threshold)
+                .put("center", center.packedBase64())
+                .put("scale", scale.packedBase64())
+                .put("heads", JSONArray(heads.map { it.toJson() }))
         }
-        return JSONObject()
-            .put("version", MODEL_VERSION_ENSEMBLE)
-            .put("extractor", WAKE_EXTRACTOR)
-            .put("threshold", threshold)
-            .put("center", center.packedBase64())
-            .put("scale", scale.packedBase64())
-            .put("heads", JSONArray(heads.map { it.toJson() }))
+        if (suffixGate != null) {
+            base.put("suffixGate", suffixGate.toJson())
+        }
+        return base
     }
 
     companion object {
@@ -236,7 +365,8 @@ class CustomWakeModel internal constructor(
                     BottleneckHead.parse(obj)
                 }
             }
-            return CustomWakeModel(threshold, center, scale, heads)
+            val suffixGate = json.optJSONObject("suffixGate")?.let(SuffixPrototypeGate::parse)
+            return CustomWakeModel(threshold, center, scale, heads, suffixGate)
         }
     }
 }
@@ -245,6 +375,7 @@ class CustomWakeModel internal constructor(
 internal class EnsembleScorer(val model: CustomWakeModel) {
     private val normFrame = FloatArray(WAKE_CHANNELS)
     private val projected = Array(model.heads.size) { FloatArray(PROJ_INPUTS) }
+    private val centeredWindow = if (model.suffixGate != null) FloatArray(WAKE_INPUTS) else null
     private val hiddenScratch = FloatArray(HIDDEN_DIM)
     private var warmed = false
     private var previous = 0f
@@ -262,6 +393,7 @@ internal class EnsembleScorer(val model: CustomWakeModel) {
     fun resetAll() {
         warmed = false
         for (buf in projected) buf.fill(0f)
+        centeredWindow?.fill(0f)
         resetWindow()
     }
 
@@ -271,6 +403,8 @@ internal class EnsembleScorer(val model: CustomWakeModel) {
         for (c in 0 until WAKE_CHANNELS) {
             normFrame[c] = (vector[c] - center[c]) * scale[c]
         }
+        val gate = model.suffixGate
+        val cWin = centeredWindow
         val heads = model.heads
         if (!warmed) {
             for (h in heads.indices) {
@@ -280,12 +414,22 @@ internal class EnsembleScorer(val model: CustomWakeModel) {
                     buf.copyInto(buf, s * PROJ_DIM, 0, PROJ_DIM)
                 }
             }
+            if (gate != null && cWin != null) {
+                gate.projectFrameOrthogonal(normFrame, 0, cWin, 0)
+                for (s in 1 until WAKE_STEPS) {
+                    cWin.copyInto(cWin, s * WAKE_CHANNELS, 0, WAKE_CHANNELS)
+                }
+            }
             warmed = true
         } else {
             for (h in heads.indices) {
                 val buf = projected[h]
                 buf.copyInto(buf, 0, PROJ_DIM)
                 heads[h].projectNormalizedFrame(normFrame, 0, buf, PROJ_INPUTS - PROJ_DIM)
+            }
+            if (gate != null && cWin != null) {
+                cWin.copyInto(cWin, 0, WAKE_CHANNELS)
+                gate.projectFrameOrthogonal(normFrame, 0, cWin, WAKE_INPUTS - WAKE_CHANNELS)
             }
         }
         var sum = 0f
@@ -295,7 +439,12 @@ internal class EnsembleScorer(val model: CustomWakeModel) {
             sum += s
             if (s > maxScore) maxScore = s
         }
-        val raw = CustomWakeModel.aggregateScores(sum, maxScore, heads.size)
+        val mlpRaw = CustomWakeModel.aggregateScores(sum, maxScore, heads.size)
+        val raw = if (gate != null && cWin != null && mlpRaw > 0.02f) {
+            mlpRaw * gate.multiplierForOrth(cWin)
+        } else {
+            mlpRaw
+        }
         peak = maxOf(peak, raw)
         score = min(raw, previous)
         previous = raw
