@@ -67,6 +67,7 @@ class CustomWakeAudioSession internal constructor(
     private val assetLoader: WakeAssetLoader,
 ) : Closeable {
     private var extractor: SpeechFeatures? = null
+    private var vadGate: SileroVadGate? = null
     private var scorer: EnsembleScorer? = null
     private var currentModel: CustomWakeModel? = null
     private var currentCapture: CaptureRequest? = null
@@ -74,6 +75,8 @@ class CustomWakeAudioSession internal constructor(
     private var suppressed = false
     private var lastLiveHitMs = 0L
     private var lastLiveCutoff = 0
+    private var vadCooldownBlocks = 0
+    internal var vadEnabled: Boolean = true
 
     // Pre-allocated state & non-allocating block consumers for steady-state standby / live-test inference
     private var pendingCaptureReq: CaptureRequest? = null
@@ -88,12 +91,34 @@ class CustomWakeAudioSession internal constructor(
 
     private val scoreConsumer = BlockFeatureConsumer { features, _, _ ->
         val sc = pendingActiveScorer
-        if (!suppressed && sc != null && sc.append(features) > pendingCutoffFloat) {
-            pendingDetected = true
+        val exceeded = !suppressed && sc != null && sc.append(features) > pendingCutoffFloat
+        if (vadCooldownBlocks > 0) {
+            vadCooldownBlocks--
+            return@BlockFeatureConsumer
+        }
+        if (exceeded && !pendingDetected) {
+            if (!vadEnabled) {
+                pendingDetected = true
+            } else {
+                val ext = extractor
+                if (ext != null) {
+                    val summary = ensureVadGate().verifyRing(
+                        ring = ext.pcm16kRing,
+                        writePos = ext.pcm16kRingWritePos,
+                        filledSamples = ext.pcm16kRingFilled,
+                    )
+                    if (summary.isSpeech) {
+                        pendingDetected = true
+                    } else {
+                        vadCooldownBlocks = summary.cooldownBlocks
+                    }
+                }
+            }
         }
     }
 
     internal fun currentExtractorForTest(): SpeechFeatures? = extractor
+    internal fun currentVadGateForTest(): SileroVadGate? = vadGate
 
     fun setSuppressed(suppressed: Boolean) {
         this.suppressed = suppressed
@@ -115,6 +140,7 @@ class CustomWakeAudioSession internal constructor(
 
     fun resetWindow(thresholdPercent: Int) {
         threshold = thresholdPercent.coerceIn(5, 99) / 100f
+        vadCooldownBlocks = 0
         scorer?.resetWindow()
     }
 
@@ -123,6 +149,7 @@ class CustomWakeAudioSession internal constructor(
         scorer?.resetAll()
         currentCapture = null
         lastLiveCutoff = 0
+        vadCooldownBlocks = 0
     }
 
     fun feedPcm(
@@ -259,16 +286,23 @@ class CustomWakeAudioSession internal constructor(
     private fun ensureExtractor(): SpeechFeatures =
         extractor ?: SpeechFeatures(assetLoader::load).also { extractor = it }
 
+    private fun ensureVadGate(): SileroVadGate =
+        vadGate ?: SileroVadGate(assetLoader::load).also { vadGate = it }
+
     private fun ensureScorerFor(model: CustomWakeModel): EnsembleScorer {
         val existing = scorer
         if (existing != null && existing.model === model) return existing
         ensureExtractor().reset()
+        vadCooldownBlocks = 0
         return EnsembleScorer(model).also { scorer = it }
     }
 
     private fun closeExtractor() {
+        vadGate?.close()
+        vadGate = null
         extractor?.close()
         extractor = null
+        vadCooldownBlocks = 0
     }
 
     override fun close() {
@@ -311,6 +345,7 @@ class WakeEngine(
 
     private val augmentLock = ReentrantLock()
     private var augmentExtractor: SpeechFeatures? = null
+    private var augmentVadGate: SileroVadGate? = null
 
     private val _state = MutableStateFlow(snapshotState())
     val state: StateFlow<WakeEngineState> = _state.asStateFlow()
@@ -323,7 +358,7 @@ class WakeEngine(
     val isSessionActive: Boolean get() = isCaptureActive || isLiveTestActive
 
     internal val hasActiveAugmentExtractor: Boolean
-        get() = augmentLock.withLock { augmentExtractor != null }
+        get() = augmentLock.withLock { augmentExtractor != null || augmentVadGate != null }
 
     internal fun activeCapture(): CaptureRequest? = recordingRef.get()
     internal fun activeLiveTest(): LiveTestConfig? = liveTestRef.get()
@@ -393,6 +428,8 @@ class WakeEngine(
 
     internal fun closeAugmentExtractorSync() {
         augmentLock.withLock {
+            augmentVadGate?.close()
+            augmentVadGate = null
             augmentExtractor?.close()
             augmentExtractor = null
         }
@@ -406,6 +443,20 @@ class WakeEngine(
         timeoutMs: Long = 11_000L,
         startedAtElapsedMs: Long = elapsedRealtimeSafe(),
         dispatcher: CoroutineDispatcher = Dispatchers.Default,
+        onStart: () -> Unit = {},
+    ): EnrolledUtterance = recordUtteranceInternal(
+        timeoutMs = timeoutMs,
+        startedAtElapsedMs = startedAtElapsedMs,
+        dispatcher = dispatcher,
+        requireSpeechVad = true,
+        onStart = onStart,
+    )
+
+    internal suspend fun recordUtteranceInternal(
+        timeoutMs: Long = 11_000L,
+        startedAtElapsedMs: Long = elapsedRealtimeSafe(),
+        dispatcher: CoroutineDispatcher = Dispatchers.Default,
+        requireSpeechVad: Boolean = true,
         onStart: () -> Unit = {},
     ): EnrolledUtterance {
         val request = CaptureRequest(
@@ -425,6 +476,12 @@ class WakeEngine(
             val variants = if (slice != null) {
                 withContext(dispatcher) {
                     augmentLock.withLock {
+                        if (requireSpeechVad) {
+                            val vad = augmentVadGate ?: SileroVadGate(assetLoader::load).also { augmentVadGate = it }
+                            if (!vad.hasSpeechInSlice(slice)) {
+                                throw UtteranceNotDetectedException("No human speech detected during enrollment")
+                            }
+                        }
                         val feat = augmentExtractor ?: SpeechFeatures(assetLoader::load).also { augmentExtractor = it }
                         WaveformAugmenter.extractVariants(
                             slice16k = slice,
@@ -594,6 +651,7 @@ class WakeEngine(
             "melspectrogram.onnx",
             "embedding_model.onnx",
             "negatives.bin",
+            SILERO_VAD_ASSET,
         )
     }
 }

@@ -108,6 +108,11 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
     private val cachedSilenceFeatures = FloatArray(WAKE_CHANNELS)
     private var hasSilenceFeatures = false
     private var silentRunBlocks = 0
+    internal val pcm16kRing = ShortArray(VAD_RING_SAMPLES)
+    internal var pcm16kRingWritePos = 0
+        private set
+    internal var pcm16kRingFilled = 0
+        private set
     private val spectrum: Network
     private val embedding: Network
 
@@ -173,6 +178,8 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
         mel.fill(1f)
         hasSilenceFeatures = false
         silentRunBlocks = 0
+        pcm16kRingWritePos = 0
+        pcm16kRingFilled = 0
     }
 
     internal fun resetRunCounters() {
@@ -182,7 +189,18 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
 
     internal fun stepBlock16kInto(block: FloatArray, dest: FloatArray, allowSilenceSkip: Boolean = false): Float {
         var power = 0f
-        for (sample in block) power += sample * sample
+        var ringPos = pcm16kRingWritePos
+        val ring = pcm16kRing
+        val ringCap = ring.size
+        for (sample in block) {
+            power += sample * sample
+            ring[ringPos] = sample.roundToInt().coerceIn(-32768, 32767).toShort()
+            if (++ringPos == ringCap) ringPos = 0
+        }
+        pcm16kRingWritePos = ringPos
+        if (pcm16kRingFilled < ringCap) {
+            pcm16kRingFilled = (pcm16kRingFilled + block.size).coerceAtMost(ringCap)
+        }
         val meanPower = power / block.size
 
         pcm.copyInto(pcm, 0, block.size)

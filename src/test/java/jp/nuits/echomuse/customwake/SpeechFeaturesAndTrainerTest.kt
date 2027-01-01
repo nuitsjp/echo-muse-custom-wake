@@ -259,8 +259,23 @@ class SpeechFeaturesAndTrainerTest {
             val enrollBytes = ByteBuffer.allocate(enrollPcm.size * 2).order(ByteOrder.LITTLE_ENDIAN)
                 .apply { asShortBuffer().put(enrollPcm) }.array()
 
+            // 1a. Pure synthetic tone / non-speech transients are rejected by default Silero VAD enrollment guard
+            var nonSpeechRejected = false
+            try {
+                coroutineScope {
+                    val job = async { engine.recordUtterance(startedAtElapsedMs = 0L) }
+                    while (!engine.isCaptureActive) delay(5)
+                    session.feedPcm(enrollBytes, 16_000, ByteArray(0))
+                    job.await()
+                }
+            } catch (_: UtteranceNotDetectedException) {
+                nonSpeechRejected = true
+            }
+            assertTrue("Expected pure non-speech tone to be rejected by Silero VAD enrollment guard", nonSpeechRejected)
+
+            // 1b. Verify augmentExtractor & augmentVadGate open during recordUtterance and close immediately upon commitNewProfile
             val utt = coroutineScope {
-                val job = async { engine.recordUtterance(startedAtElapsedMs = 0L) }
+                val job = async { engine.recordUtteranceInternal(startedAtElapsedMs = 0L, requireSpeechVad = false) }
                 while (!engine.isCaptureActive) delay(5)
                 session.feedPcm(enrollBytes, 16_000, ByteArray(0))
                 job.await()
@@ -310,6 +325,102 @@ class SpeechFeaturesAndTrainerTest {
                 noSkipPeak = maxOf(noSkipPeak, r.peakScore)
             }
             assertTrue("Expected onset peak score diff < 1e-4, got ${abs(skippedPeak - noSkipPeak)}", abs(skippedPeak - noSkipPeak) < 1e-4f)
+        } finally {
+            session.close()
+            engine.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun lazySileroVadBlocksHighScoreKeystrokeTransientsWithZeroIdleOverheadAcross16kAnd24k() {
+        val dir = createTempDirectory().toFile()
+        // Construct a worst-case over-triggering model (b2 = +6.0 -> sigmoid(6.0) = 0.9975 > 0.98 on every frame)
+        val alwaysHighJson = JSONObject()
+            .put("version", MODEL_VERSION_SINGLE)
+            .put("extractor", WAKE_EXTRACTOR)
+            .put("threshold", 98)
+            .put("center", FloatArray(96).packedBase64())
+            .put("scale", FloatArray(96) { 1f }.packedBase64())
+            .put("pw", FloatArray(96 * 16).packedBase64())
+            .put("pb", FloatArray(16).packedBase64())
+            .put("w1", FloatArray(256 * 32).packedBase64())
+            .put("b1", FloatArray(32).packedBase64())
+            .put("w2", FloatArray(32).packedBase64())
+            .put("b2", floatArrayOf(6f).packedBase64())
+        val alwaysHighModel = CustomWakeModel.parse(alwaysHighJson)
+
+        // Also construct a normal quiet-rejecting model (b2 = -6.0 -> sigmoid(-6.0) = 0.0025 < threshold)
+        val neverHighJson = JSONObject(alwaysHighJson.toString()).put("b2", floatArrayOf(-6f).packedBase64())
+        val neverHighModel = CustomWakeModel.parse(neverHighJson)
+
+        val engine = WakeEngine(WakeStore(File(dir, "wake.json")), ::loadTestAsset)
+        val session = engine.createAudioSession()
+        try {
+            engine.verifyRequiredAssets()
+
+            // Synthesize 2.4s of realistic broadband mechanical keystroke clicks (6.5 keys/sec) at 16 kHz and 24 kHz
+            val rng = WakeTrainer.MulberryRng(99)
+            fun buildTypingPcm(sr: Int): ShortArray {
+                val total = (sr * 24) / 10
+                val out = ShortArray(total)
+                var pos = sr / 8
+                while (pos < total - sr / 10) {
+                    val burstLen = sr / 40 // 25 ms transient click + desk thud
+                    for (i in 0 until burstLen) {
+                        val env = kotlin.math.exp(-i.toDouble() / (sr * 0.004))
+                        val click = rng.nextUnitNoise() * 9000.0 + sin(2.0 * PI * 320.0 * i / sr) * 5500.0
+                        val idx = pos + i
+                        val mixed = out[idx].toInt() + (click * env).toInt()
+                        out[idx] = mixed.coerceIn(-32768, 32767).toShort()
+                    }
+                    pos += (sr * (110 + rng.nextInt(90))) / 1000
+                }
+                return out
+            }
+
+            val typing16k = buildTypingPcm(16_000)
+            val typing16kBytes = ByteBuffer.allocate(typing16k.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+                .apply { asShortBuffer().put(typing16k) }.array()
+
+            // 1. Steady-state standby when classifier score stays below threshold: VAD session is never even allocated/run
+            session.selectModel(neverHighModel, 85)
+            session.reset()
+            for (pos in typing16kBytes.indices step 1280) {
+                val res = session.feedPcm(typing16kBytes.copyOfRange(pos, minOf(typing16kBytes.size, pos + 1280)), 16_000, ByteArray(0))
+                assertFalse(res.detected)
+            }
+            assertEquals(0L, session.currentVadGateForTest()?.evaluationCount ?: 0L)
+
+            // 2. Worst-case 0.9975 classifier score on 16 kHz keystrokes: blocked by lazy Silero VAD gate in standby
+            session.selectModel(alwaysHighModel, 98)
+            session.reset()
+            var maxRawDecision16k = 0f
+            for (pos in typing16kBytes.indices step 1280) {
+                val res = session.feedPcm(typing16kBytes.copyOfRange(pos, minOf(typing16kBytes.size, pos + 1280)), 16_000, ByteArray(0))
+                maxRawDecision16k = maxOf(maxRawDecision16k, res.decisionScore)
+                assertFalse("Expected 16 kHz keystrokes with >0.98 classifier score to be blocked by VAD", res.detected)
+            }
+            assertTrue("Expected underlying classifier score > 0.99, got $maxRawDecision16k", maxRawDecision16k > 0.99f)
+            val vadRuns16k = session.currentVadGateForTest()?.evaluationCount ?: 0L
+            assertTrue("Expected lazy VAD to run with cooldown (< 15 checks over 30 blocks), got $vadRuns16k", vadRuns16k in 1L..15L)
+
+            // 3. Same guarantee on 24 kHz resampled path AND active Live Test mode
+            val typing24k = buildTypingPcm(24_000)
+            val typing24kBytes = ByteBuffer.allocate(typing24k.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+                .apply { asShortBuffer().put(typing24k) }.array()
+            engine.startLiveTest(alwaysHighModel, 98)
+            session.reset()
+            for (pos in typing24kBytes.indices step 1920) {
+                val res = session.feedPcm(
+                    nativePcm = typing24kBytes.copyOfRange(pos, minOf(typing24kBytes.size, pos + 1920)),
+                    nativeSampleRate = 24_000,
+                    pcm24k = typing24kBytes.copyOfRange(pos, minOf(typing24kBytes.size, pos + 1920)),
+                    nowElapsedMs = (pos / 48) + 2_000L,
+                )
+                assertFalse("Expected 24 kHz live-test keystrokes to be blocked by VAD", res.detected)
+            }
+            assertEquals(null, engine.liveTestHit.value)
+            engine.stopLiveTest()
         } finally {
             session.close()
             engine.close()

@@ -272,6 +272,7 @@ class CustomWakeStoreAndModelTest {
             "melspectrogram.onnx" to byteArrayOf(1),
             "embedding_model.onnx" to byteArrayOf(2),
             "negatives.bin" to byteArrayOf(3),
+            "silero_vad_16k_op15.onnx" to byteArrayOf(4),
         )
         val engine = WakeEngine(
             store = WakeStore(file),
@@ -279,7 +280,7 @@ class CustomWakeStoreAndModelTest {
             onLibraryChanged = { notifications++ },
         )
 
-        // Asset check passes when all 3 assets exist and fails fast when one is missing
+        // Asset check passes when all 4 assets exist and fails fast when one is missing
         engine.verifyRequiredAssets()
         val brokenEngine = WakeEngine(
             store = WakeStore(File(dir, "other.json")),
