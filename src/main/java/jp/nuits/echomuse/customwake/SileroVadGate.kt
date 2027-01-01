@@ -57,7 +57,10 @@ internal class SileroVadGate(load: (String) -> ByteArray) : Closeable {
         session = OrtSession.SessionOptions().use { opts ->
             opts.setIntraOpNumThreads(1)
             opts.setInterOpNumThreads(1)
-            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            // Level-1 CSE in onnxruntime-android 1.24.3 armeabi-v7a issues an unaligned LDRD on SSO TensorProto::raw_data
+            // for 1-element ConstantOfShape attributes (SIGBUS BUS_ADRALN on 32-bit ARMv7); NO_OPT skips graph transformers
+            // with bit-identical VAD probabilities and faster session startup.
+            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT)
             env.createSession(modelBytes, opts)
         }
         var inT: OnnxTensor? = null

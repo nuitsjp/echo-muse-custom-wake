@@ -38,7 +38,7 @@ The published AAR does **not** redistribute `melspectrogram.onnx` or `embedding_
 
 ```kotlin
 dependencies {
-    implementation("com.github.nuitsjp:echo-muse-custom-wake:v0.2.2")
+    implementation("com.github.nuitsjp:echo-muse-custom-wake:v0.2.3")
 }
 ```
 
@@ -51,7 +51,7 @@ See `echo-muse/app/build.gradle.kts` for the `prepareWakeAssets` Gradle task tha
 .\gradlew.bat testDebugUnitTest
 
 # Build release AAR and install to local Maven repository (~/.m2)
-.\gradlew.bat "-PreleaseVersion=v0.2.2" assembleRelease publishToMavenLocal
+.\gradlew.bat "-PreleaseVersion=v0.2.3" assembleRelease publishToMavenLocal
 ```
 
 To rebuild `libcustom_wake_trainer.so` from `src/main/cpp/wake_trainer_jni.cpp` (requires Android NDK & CMake):
