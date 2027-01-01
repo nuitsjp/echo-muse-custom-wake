@@ -1,16 +1,23 @@
 package jp.nuits.echomuse.customwake
 
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.io.path.createTempDirectory
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.sin
 
 class SpeechFeaturesAndTrainerTest {
@@ -205,5 +212,108 @@ class SpeechFeaturesAndTrainerTest {
             "Expected one-breath trailing speech decision > threshold (${reparsed.threshold / 100f}), got $oneBreathDecision",
             oneBreathDecision > reparsed.threshold / 100f,
         )
+    }
+
+    @Test fun negativePackIntegerStatsCacheAndAffineCoefficientsMatchExactReference() {
+        val negBytes = loadTestAsset("negatives.bin")
+        NegativePack.clearCacheForTest()
+        val legacy = NegativePack.parse(negBytes, useCache = false, fastIntegerStats = false)
+        val fast = NegativePack.parse(negBytes, useCache = true, fastIntegerStats = true)
+        val cached = NegativePack.parse(negBytes.copyOf(), useCache = true, fastIntegerStats = true)
+        assertSame(fast, cached)
+
+        for (c in 0 until WAKE_CHANNELS) {
+            assertEquals(
+                legacy.trainSum[c] / legacy.trainFrameCount,
+                fast.trainSum[c] / fast.trainFrameCount,
+                1e-5,
+            )
+            assertEquals(
+                legacy.trainSumSq[c] / legacy.trainFrameCount,
+                fast.trainSumSq[c] / fast.trainFrameCount,
+                1e-3,
+            )
+        }
+
+        val mean = FloatArray(WAKE_CHANNELS) { it * 0.05f - 1.2f }
+        val scale = FloatArray(WAKE_CHANNELS) { 0.4f + (it % 7) * 0.1f }
+        val lut = fast.buildNormLut(mean, scale)
+        val (bias, affineScale) = fast.buildNormAffine(mean, scale)
+        for (c in 0 until WAKE_CHANNELS) {
+            for (q in intArrayOf(0, 1, 64, 128, 254, 255)) {
+                assertEquals(lut[(c shl 8) + q], bias[c] + q * affineScale[c], 1e-5f)
+            }
+        }
+    }
+
+    @Test fun augmentExtractorReleasesImmediatelyOnCommitAndStandbySilenceSkippingPreservesOnset() = runBlocking {
+        val dir = createTempDirectory().toFile()
+        val engine = WakeEngine(WakeStore(File(dir, "wake.json")), ::loadTestAsset)
+        val session = engine.createAudioSession()
+        try {
+            // 1. Verify augmentExtractor opens during recordUtterance and closes immediately upon commitNewProfile
+            val enrollPcm = ShortArray(ENROLL_POSITIVE_STEPS * PCM_BLOCK_16K) { idx ->
+                val b = idx / PCM_BLOCK_16K
+                if (b in 10..18) (6500 * sin(idx * 0.14)).toInt().toShort() else 12
+            }
+            val enrollBytes = ByteBuffer.allocate(enrollPcm.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+                .apply { asShortBuffer().put(enrollPcm) }.array()
+
+            val utt = coroutineScope {
+                val job = async { engine.recordUtterance(startedAtElapsedMs = 0L) }
+                while (!engine.isCaptureActive) delay(5)
+                session.feedPcm(enrollBytes, 16_000, ByteArray(0))
+                job.await()
+            }
+            assertTrue(engine.hasActiveAugmentExtractor)
+            var draft = SpeakerDraft("パパ")
+            repeat(5) { draft = draft.appendUtterance(utt) }
+            engine.commitNewProfile("へいくろすけ", draft, List(3) { FloatArray(WAKE_INPUTS).packedBase64() })
+            assertFalse(engine.hasActiveAugmentExtractor)
+
+            // 2. Verify standby stationary-silence skipping cuts embedding_model.onnx runs >80% without altering speech onset scores
+            val model = CustomWakeModel.parse(sampleV2ModelJson(80))
+            session.selectModel(model, 80)
+            val extractor = checkNotNull(session.currentExtractorForTest())
+
+            val silence20ms = ByteArray(640) { idx -> if (idx % 2 == 0) 10 else 0 }
+            session.reset()
+            extractor.resetRunCounters()
+            // Feed 20 seconds (1,000 x 20 ms = 250 x 80 ms blocks) of stationary quiet room floor
+            repeat(1000) { session.feedPcm(silence20ms, 16_000, ByteArray(0)) }
+            assertEquals(250L, extractor.spectrumRunCount)
+            assertTrue(
+                "Expected embeddingRunCount <= 45 during 250 silent blocks, got ${extractor.embeddingRunCount}",
+                extractor.embeddingRunCount <= 45L,
+            )
+
+            // Feed speech burst immediately out of active silence-skipping state and compare against no-skip reference
+            val burstPcm = ShortArray(24 * PCM_BLOCK_16K) { idx ->
+                val b = idx / PCM_BLOCK_16K
+                if (b in 2..15) (4200 * sin(idx * 0.16) + 2100 * sin(idx * 0.29)).toInt().toShort() else 10
+            }
+            val burstBytes = ByteBuffer.allocate(burstPcm.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+                .apply { asShortBuffer().put(burstPcm) }.array()
+
+            var skippedPeak = 0f
+            for (pos in burstBytes.indices step 640) {
+                val r = session.feedPcm(burstBytes.copyOfRange(pos, pos + 640), 16_000, ByteArray(0))
+                skippedPeak = maxOf(skippedPeak, r.peakScore)
+            }
+
+            extractor.silenceSkipGatePower = 0f
+            session.reset()
+            repeat(1000) { session.feedPcm(silence20ms, 16_000, ByteArray(0)) }
+            var noSkipPeak = 0f
+            for (pos in burstBytes.indices step 640) {
+                val r = session.feedPcm(burstBytes.copyOfRange(pos, pos + 640), 16_000, ByteArray(0))
+                noSkipPeak = maxOf(noSkipPeak, r.peakScore)
+            }
+            assertTrue("Expected onset peak score diff < 1e-4, got ${abs(skippedPeak - noSkipPeak)}", abs(skippedPeak - noSkipPeak) < 1e-4f)
+        } finally {
+            session.close()
+            engine.close()
+            dir.deleteRecursively()
+        }
     }
 }

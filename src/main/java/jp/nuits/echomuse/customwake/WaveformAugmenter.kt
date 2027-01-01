@@ -15,7 +15,6 @@ import kotlin.math.sqrt
 internal object WaveformAugmenter {
     private const val MIN_WARMUP_BLOCKS = 8
 
-    //Deterministic LCG/XorShift RNG for reproducible augmentation without allocation overhead.
     private class FastRng(seed: Int) {
         private var state = if (seed == 0) 0x6D2B79F5 else seed
 
@@ -80,13 +79,14 @@ internal object WaveformAugmenter {
         rng: FastRng,
     ): FloatArray {
         val block = FloatArray(PCM_BLOCK_16K)
+        val embBuf = FloatArray(WAKE_CHANNELS)
         val out = FloatArray(windowBlocks * WAKE_CHANNELS)
         try {
             features.reset()
             val extraWarmup = (MIN_WARMUP_BLOCKS - warmupBlocks).coerceAtLeast(0)
             repeat(extraWarmup) {
                 for (i in 0 until PCM_BLOCK_16K) block[i] = (rng.nextGaussian() * 18f).coerceIn(-32768f, 32767f)
-                features.stepBlock16k(block)
+                features.stepBlock16kInto(block, embBuf, allowSilenceSkip = false)
             }
             val totalBlocks = warmupBlocks + windowBlocks
             for (b in 0 until totalBlocks) {
@@ -95,9 +95,9 @@ internal object WaveformAugmenter {
                     val v = if (base + i < pcm.size) pcm[base + i] else 0f
                     block[i] = v.roundToInt().coerceIn(-32768, 32767).toFloat()
                 }
-                val emb = features.stepBlock16k(block)
+                features.stepBlock16kInto(block, embBuf, allowSilenceSkip = false)
                 if (b >= warmupBlocks) {
-                    emb.copyInto(out, (b - warmupBlocks) * WAKE_CHANNELS)
+                    embBuf.copyInto(out, (b - warmupBlocks) * WAKE_CHANNELS)
                 }
             }
             return out
@@ -106,11 +106,10 @@ internal object WaveformAugmenter {
         }
     }
 
-    // Variant 1: Room impulse response (early reflections + decaying diffuse tail, RT60 ~0.25s) + -11 dB attenuation.
     private fun reverbAndFarField(src: ShortArray, uttRms: Float, rng: FastRng): FloatArray {
         val delays = intArrayOf(0, 176, 304, 464, 688, 944, 1232, 1520, 1840)
         val weights = floatArrayOf(1.0f, 0.36f, -0.25f, 0.19f, -0.14f, 0.10f, 0.07f, -0.05f, 0.035f)
-        val attenuation = 0.28f // ~ -11 dB far-field drop
+        val attenuation = 0.28f
         val noiseStd = (uttRms * 0.025f).coerceIn(12f, 65f)
         val out = FloatArray(src.size)
         var pink = 0f
@@ -127,7 +126,6 @@ internal object WaveformAugmenter {
         return out
     }
 
-    // Variant 2: Speed perturbation (1.09x faster speaking rate) + broadband household pink/brown noise.
     private fun speedAndColouredNoise(
         src: ShortArray,
         centerSample: Float,
@@ -152,7 +150,6 @@ internal object WaveformAugmenter {
         return out
     }
 
-    // Variant 3: Slower speaking rate (0.92x) + mild room reflections + appliance hum & soft pink noise.
     private fun slowReverbAndHum(
         src: ShortArray,
         centerSample: Float,
@@ -170,9 +167,9 @@ internal object WaveformAugmenter {
             for (i in src.indices) {
                 stretched[i] = interpolate(src, centerSample + (i - centerSample) * rate)
             }
-            val d1 = 224 // 14 ms
-            val d2 = 432 // 27 ms
-            val d3 = 736 // 46 ms
+            val d1 = 224
+            val d2 = 432
+            val d3 = 736
             for (i in src.indices) {
                 var v = stretched[i]
                 if (i >= d1) v += stretched[i - d1] * 0.24f

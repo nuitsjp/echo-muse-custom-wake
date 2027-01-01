@@ -1133,21 +1133,32 @@ internal object WakeTrainer {
         return if (pos == out.size) out else out.copyOf(pos)
     }
 
-    private suspend fun trainSingleHead(
-        seed: Int,
+    private class PreparedHeadInputs(
+        val aligned: AlignedData,
+        val bgFrame: FloatArray,
+        val normHousehold: List<FloatArray>,
+        val normTalks: List<FloatArray>,
+        val normSimilar: List<FloatArray>,
+        val spCounts: IntArray,
+        val flatSpWins: FloatArray,
+        val flatCore: FloatArray,
+        val flatLocal: FloatArray,
+        val localOffsets: IntArray,
+        val localSteps: IntArray,
+        val normBias: FloatArray,
+        val normScale: FloatArray,
+    )
+
+    private fun prepareHeadInputs(
         speakerTrainClips: List<List<FloatArray>>,
         householdClips: List<FloatArray>,
         talkClips: List<FloatArray>,
         similarClips: List<FloatArray>,
         negPack: NegativePack,
         norm: NormStats,
-        onEpochDone: () -> Unit,
-    ): BottleneckHead {
-        val rng = MulberryRng(seed)
+    ): PreparedHeadInputs {
         val mean = norm.mean
         val scale = norm.scale
-        val lut = negPack.buildNormLut(mean, scale)
-
         val normHousehold = householdClips.map { normalizeClip(it, mean, scale) }
         val normTalks = talkClips.map { normalizeClip(it, mean, scale) }
         val normSimilar = similarClips.map { normalizeClip(it, mean, scale) }
@@ -1169,87 +1180,125 @@ internal object WakeTrainer {
         val speakerNorms = speakerTrainClips.map { list -> list.map { normalizeClip(it, mean, scale) } }
         val aligned = alignSpeakers(speakerNorms, bgFrame)
 
-        if (NativeWakeTrainer.isAvailable) {
-            val spCounts = IntArray(aligned.bySpeaker.size) { aligned.bySpeaker[it].size }
-            val totalSpWins = spCounts.sum()
-            val flatSpWins = FloatArray(totalSpWins * WAKE_INPUTS)
-            var spOff = 0
-            for (wins in aligned.bySpeaker) {
-                for (w in wins) {
-                    w.copyInto(flatSpWins, spOff)
-                    spOff += WAKE_INPUTS
-                }
+        val spCounts = IntArray(aligned.bySpeaker.size) { aligned.bySpeaker[it].size }
+        val totalSpWins = spCounts.sum()
+        val flatSpWins = FloatArray(totalSpWins * WAKE_INPUTS)
+        var spOff = 0
+        for (wins in aligned.bySpeaker) {
+            for (w in wins) {
+                w.copyInto(flatSpWins, spOff)
+                spOff += WAKE_INPUTS
             }
-            val flatCore = FloatArray(aligned.core.size * WAKE_INPUTS)
-            for (i in aligned.core.indices) aligned.core[i].copyInto(flatCore, i * WAKE_INPUTS)
-
-            val allLocal = ArrayList<FloatArray>(normHousehold.size + normTalks.size + normSimilar.size).apply {
-                addAll(normHousehold)
-                addAll(normTalks)
-                addAll(normSimilar)
-            }
-            val localOffsets = IntArray(allLocal.size)
-            val localSteps = IntArray(allLocal.size)
-            var totalLocalFloats = 0
-            for (i in allLocal.indices) {
-                localOffsets[i] = totalLocalFloats
-                localSteps[i] = allLocal[i].size / WAKE_CHANNELS
-                totalLocalFloats += allLocal[i].size
-            }
-            val flatLocal = FloatArray(totalLocalFloats)
-            for (i in allLocal.indices) allLocal[i].copyInto(flatLocal, localOffsets[i])
-
-            val posTarget = (speakerTrainClips.size * 240).coerceIn(480, 780)
-            val outWeights = FloatArray(NativeWakeTrainer.TOTAL_WEIGHTS)
-            val cancelFlag = IntArray(1)
-            val parentCtx = coroutineContext
-            val cb = NativeEpochCallback {
-                try {
-                    parentCtx.ensureActive()
-                    onEpochDone()
-                } catch (_: Throwable) {
-                    cancelFlag[0] = 1
-                }
-            }
-            val rc = NativeWakeTrainer.nativeTrainSingleHead(
-                seed = seed,
-                negPackBytes = negPack.rawBytes,
-                trainClipStarts = negPack.trainClipStarts,
-                trainClipSteps = negPack.trainClipStepsArray,
-                normLut = lut,
-                speakerWindows = flatSpWins,
-                speakerWinCounts = spCounts,
-                corePos = flatCore,
-                coreCount = aligned.core.size,
-                alignedSpeechEnd = aligned.alignedSpeechEnd,
-                bgFrame = bgFrame,
-                localClips = flatLocal,
-                localClipOffsets = localOffsets,
-                localClipSteps = localSteps,
-                hhClipCount = normHousehold.size,
-                talkClipCount = normTalks.size,
-                simClipCount = normSimilar.size,
-                posTarget = posTarget,
-                stage1Epochs = 16,
-                stage2Epochs = 14,
-                stage3Epochs = 10,
-                outWeights = outWeights,
-                cancelFlag = cancelFlag,
-                progressCallback = cb,
-            )
-            parentCtx.ensureActive()
-            check(rc == 0) { "Native wake trainer failed with status=$rc" }
-            return NativeWakeTrainer.unpackHead(outWeights)
         }
+        val flatCore = FloatArray(aligned.core.size * WAKE_INPUTS)
+        for (i in aligned.core.indices) aligned.core[i].copyInto(flatCore, i * WAKE_INPUTS)
 
-        val negPool = buildNegativePool(
-            negPack = negPack,
-            lut = lut,
+        val allLocal = ArrayList<FloatArray>(normHousehold.size + normTalks.size + normSimilar.size).apply {
+            addAll(normHousehold)
+            addAll(normTalks)
+            addAll(normSimilar)
+        }
+        val localOffsets = IntArray(allLocal.size)
+        val localSteps = IntArray(allLocal.size)
+        var totalLocalFloats = 0
+        for (i in allLocal.indices) {
+            localOffsets[i] = totalLocalFloats
+            localSteps[i] = allLocal[i].size / WAKE_CHANNELS
+            totalLocalFloats += allLocal[i].size
+        }
+        val flatLocal = FloatArray(totalLocalFloats)
+        for (i in allLocal.indices) allLocal[i].copyInto(flatLocal, localOffsets[i])
+
+        val (normBias, normScale) = negPack.buildNormAffine(mean, scale)
+        return PreparedHeadInputs(
+            aligned = aligned,
+            bgFrame = bgFrame,
             normHousehold = normHousehold,
             normTalks = normTalks,
             normSimilar = normSimilar,
-            corePos = aligned.core,
-            alignedSpeechEnd = aligned.alignedSpeechEnd,
+            spCounts = spCounts,
+            flatSpWins = flatSpWins,
+            flatCore = flatCore,
+            flatLocal = flatLocal,
+            localOffsets = localOffsets,
+            localSteps = localSteps,
+            normBias = normBias,
+            normScale = normScale,
+        )
+    }
+
+    private suspend fun runPreparedNativeHead(
+        seed: Int,
+        negPack: NegativePack,
+        prep: PreparedHeadInputs,
+        stage1Epochs: Int,
+        stage2Epochs: Int,
+        stage3Epochs: Int,
+        initWeights: FloatArray?,
+        onEpochDone: () -> Unit,
+    ): Pair<FloatArray, BottleneckHead> {
+        val posTarget = (prep.spCounts.size * 240).coerceIn(480, 780)
+        val outWeights = FloatArray(NativeWakeTrainer.TOTAL_WEIGHTS)
+        val cancelFlag = IntArray(1)
+        val parentCtx = coroutineContext
+        val cb = NativeEpochCallback {
+            try {
+                parentCtx.ensureActive()
+                onEpochDone()
+            } catch (_: Throwable) {
+                cancelFlag[0] = 1
+            }
+        }
+        val rc = NativeWakeTrainer.nativeTrainHead(
+            seed = seed,
+            negPackBytes = negPack.rawBytes,
+            trainClipStarts = negPack.trainClipStarts,
+            trainClipSteps = negPack.trainClipStepsArray,
+            normBias = prep.normBias,
+            normScale = prep.normScale,
+            speakerWindows = prep.flatSpWins,
+            speakerWinCounts = prep.spCounts,
+            corePos = prep.flatCore,
+            coreCount = prep.aligned.core.size,
+            alignedSpeechEnd = prep.aligned.alignedSpeechEnd,
+            bgFrame = prep.bgFrame,
+            localClips = prep.flatLocal,
+            localClipOffsets = prep.localOffsets,
+            localClipSteps = prep.localSteps,
+            hhClipCount = prep.normHousehold.size,
+            talkClipCount = prep.normTalks.size,
+            simClipCount = prep.normSimilar.size,
+            posTarget = posTarget,
+            stage1Epochs = stage1Epochs,
+            stage2Epochs = stage2Epochs,
+            stage3Epochs = stage3Epochs,
+            initWeights = initWeights,
+            outWeights = outWeights,
+            cancelFlag = cancelFlag,
+            progressCallback = cb,
+        )
+        parentCtx.ensureActive()
+        check(rc == 0) { "Native wake trainer failed with status=$rc" }
+        return outWeights to NativeWakeTrainer.unpackHead(outWeights)
+    }
+
+    private suspend fun trainKotlinFallbackHead(
+        seed: Int,
+        negPack: NegativePack,
+        norm: NormStats,
+        prep: PreparedHeadInputs,
+        onEpochDone: () -> Unit,
+    ): BottleneckHead {
+        val rng = MulberryRng(seed)
+        val lut = negPack.buildNormLut(norm.mean, norm.scale)
+        val negPool = buildNegativePool(
+            negPack = negPack,
+            lut = lut,
+            normHousehold = prep.normHousehold,
+            normTalks = prep.normTalks,
+            normSimilar = prep.normSimilar,
+            corePos = prep.aligned.core,
+            alignedSpeechEnd = prep.aligned.alignedSpeechEnd,
             rng = rng,
         )
 
@@ -1260,9 +1309,8 @@ internal object WakeTrainer {
         }
 
         val trainer = HeadTrainer(seed xor 0x5A5A5A, maxSteps)
-        val posTarget = (speakerTrainClips.size * 200).coerceIn(420, 660)
+        val posTarget = (prep.spCounts.size * 200).coerceIn(420, 660)
 
-        // Stage 1: Broad negative coverage + speaker talkClips + synthetic temporal negatives
         val s1Neg = buildStageNegatives(
             hardHandles = null,
             pool = negPool,
@@ -1272,9 +1320,9 @@ internal object WakeTrainer {
         )
         trainer.fitStage(
             posCount = posTarget,
-            bySpeaker = aligned.bySpeaker,
-            alignedSpeechEnd = aligned.alignedSpeechEnd,
-            bgFrame = bgFrame,
+            bySpeaker = prep.aligned.bySpeaker,
+            alignedSpeechEnd = prep.aligned.alignedSpeechEnd,
+            bgFrame = prep.bgFrame,
             negHandles = s1Neg,
             negPool = negPool,
             lr = 0.0024f,
@@ -1282,7 +1330,6 @@ internal object WakeTrainer {
             onEpochDone = onEpochDone,
         )
 
-        // Stage 2 & Stage 3: Streaming hard-negative mining across the full negative pool
         val stages = arrayOf(0.0010f to 8, 0.00045f to 6)
         for ((lr, epochs) in stages) {
             coroutineContext.ensureActive()
@@ -1296,9 +1343,9 @@ internal object WakeTrainer {
             )
             trainer.fitStage(
                 posCount = posTarget + 40,
-                bySpeaker = aligned.bySpeaker,
-                alignedSpeechEnd = aligned.alignedSpeechEnd,
-                bgFrame = bgFrame,
+                bySpeaker = prep.aligned.bySpeaker,
+                alignedSpeechEnd = prep.aligned.alignedSpeechEnd,
+                bgFrame = prep.bgFrame,
                 negHandles = negBatch,
                 negPool = negPool,
                 lr = lr,
@@ -1333,6 +1380,7 @@ internal object WakeTrainer {
         if (steps < WAKE_STEPS) return 0f
         val norm = normalizeClip(clip, mean, scale)
         val projBufs = Array(heads.size) { FloatArray(steps * PROJ_DIM) }
+        val scratch = FloatArray(HIDDEN_DIM)
         for (h in heads.indices) {
             val head = heads[h]
             val buf = projBufs[h]
@@ -1348,7 +1396,7 @@ internal object WakeTrainer {
             var sum = 0f
             var maxScore = -1f
             for (h in heads.indices) {
-                val s = heads[h].scoreProjectedAt(projBufs[h], pOff)
+                val s = heads[h].scoreProjectedAt(projBufs[h], pOff, scratch)
                 sum += s
                 if (s > maxScore) maxScore = s
             }
@@ -1372,6 +1420,7 @@ internal object WakeTrainer {
             steps = negPack.projectValClipFrames(valIdx, lut, heads[h].pw, heads[h].pb, projBufs[h])
         }
         if (steps < WAKE_STEPS) return 0f
+        val scratch = FloatArray(HIDDEN_DIM)
         val numWins = steps - WAKE_STEPS + 1
         var prev = 0f
         var best = 0f
@@ -1380,7 +1429,7 @@ internal object WakeTrainer {
             var sum = 0f
             var maxScore = -1f
             for (h in heads.indices) {
-                val s = heads[h].scoreProjectedAt(projBufs[h], pOff)
+                val s = heads[h].scoreProjectedAt(projBufs[h], pOff, scratch)
                 sum += s
                 if (s > maxScore) maxScore = s
             }
@@ -1392,10 +1441,33 @@ internal object WakeTrainer {
         return best
     }
 
+    private const val NATIVE_CV_STAGE1_EPOCHS = 16
+    private const val NATIVE_CV_STAGE2_EPOCHS = 14
+    private const val NATIVE_CV_STAGE3_EPOCHS = 10
+    private const val NATIVE_WARM_FINETUNE_EPOCHS = 10
+
     suspend fun trainProfile(
         profile: WakeProfile,
         householdSounds: List<String>,
         negativePackBytes: ByteArray,
+        newName: String = profile.name,
+        newAliases: Map<Int, String> = emptyMap(),
+        dispatcher: CoroutineDispatcher = Dispatchers.Default,
+        onProgress: (Int) -> Unit = {},
+    ): TrainedCandidate = trainProfileWithPack(
+        profile = profile,
+        householdSounds = householdSounds,
+        negPack = NegativePack.parse(negativePackBytes),
+        newName = newName,
+        newAliases = newAliases,
+        dispatcher = dispatcher,
+        onProgress = onProgress,
+    )
+
+    internal suspend fun trainProfileWithPack(
+        profile: WakeProfile,
+        householdSounds: List<String>,
+        negPack: NegativePack,
         newName: String = profile.name,
         newAliases: Map<Int, String> = emptyMap(),
         dispatcher: CoroutineDispatcher = Dispatchers.Default,
@@ -1408,7 +1480,6 @@ internal object WakeTrainer {
 
         val startMs = System.nanoTime() / 1_000_000L
         onProgress(2)
-        val negPack = NegativePack.parse(negativePackBytes)
         val decodedHousehold = householdSounds.map { it.unpackClipFrames() }
         val decodedSimilar = profile.similarPhrases.map { it.unpackClipFrames() }
 
@@ -1428,14 +1499,17 @@ internal object WakeTrainer {
 
         val useNative = NativeWakeTrainer.isAvailable
         val cvFolds = if (useNative) 4 else 3
-        val epochsPerHead = if (useNative) (16 + 14 + 10) else (10 + 8 + 6)
-        val totalEpochs = (cvFolds + ENSEMBLE_SEEDS) * epochsPerHead
+        val totalEpochs = if (useNative) {
+            cvFolds * (NATIVE_CV_STAGE1_EPOCHS + NATIVE_CV_STAGE2_EPOCHS + NATIVE_CV_STAGE3_EPOCHS + NATIVE_WARM_FINETUNE_EPOCHS)
+        } else {
+            (cvFolds + ENSEMBLE_SEEDS) * (10 + 8 + 6)
+        }
         val completedEpochs = AtomicInteger(0)
         var lastReported = 2
         val reportLock = Any()
         fun tickEpoch() {
             val done = completedEpochs.incrementAndGet()
-            val pct = (4 + (done * 91) / totalEpochs).coerceIn(4, 95)
+            val pct = (4 + (done * 91) / totalEpochs.coerceAtLeast(1)).coerceIn(4, 95)
             synchronized(reportLock) {
                 if (pct > lastReported) {
                     lastReported = pct
@@ -1444,8 +1518,6 @@ internal object WakeTrainer {
             }
         }
 
-        // Unified multi-core pool: launch all CV folds AND all 3 full-data ensemble seeds together
-        // (ensemble weights do not depend on CV's threshold), reducing 3 sequential waves to 2 waves!
         val workerLimit = Semaphore(min(4, Runtime.getRuntime().availableProcessors().coerceAtLeast(1)))
         onProgress(4)
 
@@ -1464,13 +1536,23 @@ internal object WakeTrainer {
         fullExtraNorm.addAll(decodedSimilar)
         for (tr in fullSpeakerClips) fullExtraNorm.addAll(tr)
         val fullNorm = computeNormWithPack(negPack, fullExtraNorm)
+        val sharedFullPrep = prepareHeadInputs(
+            fullSpeakerClips,
+            decodedHousehold,
+            fullTalks,
+            decodedSimilar,
+            negPack,
+            fullNorm,
+        )
 
-        // Phase 1 & Phase 2 launched concurrently on the shared workerLimit pool
         data class FoldEval(
             val speakerScores: Map<Int, List<Float>>,
             val householdScore: Float?,
             val talkScores: List<Float>,
+            val warmEnsembleHead: BottleneckHead?,
         )
+
+        val ensembleSeeds = intArrayOf(4201, 7331, 9973, 13337)
 
         val foldDeferreds = (0 until cvFolds).map { fold ->
             async(dispatcher) {
@@ -1514,20 +1596,43 @@ internal object WakeTrainer {
                     extraNorm.addAll(decodedSimilar)
                     for (tr in trainSpeakerClips) extraNorm.addAll(tr)
                     val foldNorm = computeNormWithPack(negPack, extraNorm)
-
-                    val head = trainSingleHead(
-                        seed = 1000 + fold * 97,
-                        speakerTrainClips = trainSpeakerClips,
-                        householdClips = trainHousehold,
-                        talkClips = trainTalks,
-                        similarClips = decodedSimilar,
-                        negPack = negPack,
-                        norm = foldNorm,
-                        onEpochDone = ::tickEpoch,
+                    val foldPrep = prepareHeadInputs(
+                        trainSpeakerClips,
+                        trainHousehold,
+                        trainTalks,
+                        decodedSimilar,
+                        negPack,
+                        foldNorm,
                     )
 
+                    val cvWeights: FloatArray?
+                    val cvHead: BottleneckHead
+                    if (useNative) {
+                        val (rawW, h) = runPreparedNativeHead(
+                            seed = 1000 + fold * 97,
+                            negPack = negPack,
+                            prep = foldPrep,
+                            stage1Epochs = NATIVE_CV_STAGE1_EPOCHS,
+                            stage2Epochs = NATIVE_CV_STAGE2_EPOCHS,
+                            stage3Epochs = NATIVE_CV_STAGE3_EPOCHS,
+                            initWeights = null,
+                            onEpochDone = ::tickEpoch,
+                        )
+                        cvWeights = rawW
+                        cvHead = h
+                    } else {
+                        cvWeights = null
+                        cvHead = trainKotlinFallbackHead(
+                            seed = 1000 + fold * 97,
+                            negPack = negPack,
+                            norm = foldNorm,
+                            prep = foldPrep,
+                            onEpochDone = ::tickEpoch,
+                        )
+                    }
+
                     val padBg = trainHousehold.first()
-                    val singleList = listOf(head)
+                    val singleList = listOf(cvHead)
                     val spScores = valSpeakerClips.mapValues { (_, clips) ->
                         clips.map { c ->
                             scoreClipPairwise(padPositiveClip(c, padBg, 5), foldNorm.mean, foldNorm.scale, singleList)
@@ -1539,36 +1644,80 @@ internal object WakeTrainer {
                     val tkScores = valTalks.map {
                         scoreClipPairwise(it, foldNorm.mean, foldNorm.scale, singleList)
                     }
-                    FoldEval(spScores, hhScore, tkScores)
+
+                    // Warm-start fine-tune each fold's CV head onto 100% pre-aligned data in a single wave
+                    val warmHead = if (useNative && cvWeights != null) {
+                        runPreparedNativeHead(
+                            seed = ensembleSeeds[fold % ensembleSeeds.size],
+                            negPack = negPack,
+                            prep = sharedFullPrep,
+                            stage1Epochs = 0,
+                            stage2Epochs = 0,
+                            stage3Epochs = NATIVE_WARM_FINETUNE_EPOCHS,
+                            initWeights = cvWeights,
+                            onEpochDone = ::tickEpoch,
+                        ).second
+                    } else {
+                        null
+                    }
+
+                    FoldEval(spScores, hhScore, tkScores, warmHead)
                 }
             }
         }
 
-        val ensembleSeeds = intArrayOf(4201, 7331, 9973, 13337)
-        val ensembleDeferreds = (0 until ENSEMBLE_SEEDS).map { idx ->
-            async(dispatcher) {
-                workerLimit.withPermit {
-                    trainSingleHead(
-                        seed = ensembleSeeds[idx],
-                        speakerTrainClips = fullSpeakerClips,
-                        householdClips = decodedHousehold,
-                        talkClips = fullTalks,
-                        similarClips = decodedSimilar,
-                        negPack = negPack,
-                        norm = fullNorm,
-                        onEpochDone = ::tickEpoch,
-                    )
+        val fallbackEnsembleDeferreds = if (useNative) {
+            emptyList()
+        } else {
+            (0 until ENSEMBLE_SEEDS).map { idx ->
+                async(dispatcher) {
+                    workerLimit.withPermit {
+                        trainKotlinFallbackHead(
+                            seed = ensembleSeeds[idx],
+                            negPack = negPack,
+                            norm = fullNorm,
+                            prep = sharedFullPrep,
+                            onEpochDone = ::tickEpoch,
+                        )
+                    }
                 }
             }
         }
 
         val foldResults = foldDeferreds.awaitAll()
-        val ensembleHeads = ensembleDeferreds.awaitAll()
+        val ensembleHeads = if (useNative) {
+            foldResults.map { checkNotNull(it.warmEnsembleHead) }
+        } else {
+            fallbackEnsembleDeferreds.awaitAll()
+        }
+
+        // Align single-head OOF positive scores with 4-head upper-trimmed-mean runtime expectation (-0.343 * std)
+        var posUpperTrimShrink = 0f
+        if (ensembleHeads.size >= 3) {
+            val padBg = decodedHousehold.first()
+            var stdSum = 0.0
+            var stdCount = 0
+            for (sp in decodedSpeakers) {
+                val sampleClip = padPositiveClip(sp.primaries.first(), padBg, 5)
+                val perHead = ensembleHeads.map { h ->
+                    scoreClipPairwise(sampleClip, fullNorm.mean, fullNorm.scale, listOf(h))
+                }
+                val mean = perHead.average()
+                val variance = perHead.sumOf { (it - mean) * (it - mean) } / perHead.size
+                stdSum += sqrt(variance)
+                stdCount++
+            }
+            if (stdCount > 0) {
+                posUpperTrimShrink = ((stdSum / stdCount) * 0.343).toFloat().coerceIn(0f, 0.045f)
+            }
+        }
 
         val allOutHits = ArrayList<Float>()
         val speakerMedians = LinkedHashMap<Int, Float>()
         for (sp in decodedSpeakers) {
-            val scores = foldResults.flatMap { it.speakerScores[sp.number].orEmpty() }.sorted()
+            val scores = foldResults.flatMap { it.speakerScores[sp.number].orEmpty() }
+                .map { (it - posUpperTrimShrink).coerceAtLeast(0f) }
+                .sorted()
             allOutHits.addAll(scores)
             val mid = if (scores.isEmpty()) 0f else if (scores.size % 2 == 1) {
                 scores[scores.size / 2]
@@ -1582,13 +1731,28 @@ internal object WakeTrainer {
         val allTalkScores = foldResults.flatMap { it.talkScores }
         val talkMax = allTalkScores.maxOrNull()
 
-        // Score strictly unseen negatives.bin validation clips with the actual deployed
-        // upper-trimmed ensemble so genericMax and threshold calibration match runtime behavior.
-        val fullLut = negPack.buildNormLut(fullNorm.mean, fullNorm.scale)
-        val valProjBufs = Array(ensembleHeads.size) { FloatArray(negPack.maxClipSteps * PROJ_DIM) }
-        val genericScores = FloatArray(negPack.valClipCount) { vi ->
-            scoreValPackEnsemblePairwise(negPack, vi, fullLut, ensembleHeads, valProjBufs)
-        }.also { it.sort() }
+        val genericScores = FloatArray(negPack.valClipCount)
+        if (useNative) {
+            val packed = NativeWakeTrainer.packHeads(ensembleHeads)
+            val rc = NativeWakeTrainer.nativeScoreValPackEnsemble(
+                negPackBytes = negPack.rawBytes,
+                valClipStarts = negPack.valClipStarts,
+                valClipSteps = negPack.valClipStepsArray,
+                normBias = sharedFullPrep.normBias,
+                normScale = sharedFullPrep.normScale,
+                packedHeads = packed,
+                headCount = ensembleHeads.size,
+                outScores = genericScores,
+            )
+            check(rc == 0) { "nativeScoreValPackEnsemble failed: $rc" }
+        } else {
+            val fullLut = negPack.buildNormLut(fullNorm.mean, fullNorm.scale)
+            val valProjBufs = Array(ensembleHeads.size) { FloatArray(negPack.maxClipSteps * PROJ_DIM) }
+            for (vi in 0 until negPack.valClipCount) {
+                genericScores[vi] = scoreValPackEnsemblePairwise(negPack, vi, fullLut, ensembleHeads, valProjBufs)
+            }
+        }
+        genericScores.sort()
         val genericMax = if (genericScores.isNotEmpty()) genericScores.last() else 0f
         val genericP95 = if (genericScores.size >= 3) {
             genericScores[genericScores.size - 3]

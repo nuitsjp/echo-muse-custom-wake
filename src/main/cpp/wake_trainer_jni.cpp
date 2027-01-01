@@ -1,5 +1,7 @@
 #include <jni.h>
+#ifdef __ANDROID__
 #include <android/log.h>
+#endif
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -11,6 +13,13 @@
 #define USE_NEON 1
 #else
 #define USE_NEON 0
+#endif
+
+#if defined(__SSE__) || defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#define USE_SSE 1
+#else
+#define USE_SSE 0
 #endif
 
 namespace {
@@ -33,7 +42,7 @@ constexpr float kHiddenDropout = 0.25f;
 constexpr uint32_t kHiddenDropoutInt = static_cast<uint32_t>(kHiddenDropout * 16777216.0f);
 constexpr float kWeightDecay = 0.003f;
 constexpr int kBatchSize = 32;
-constexpr int kMicroBatch = 8; // Processes 8 samples per w1/gW1 sweep -> 8x less L2/DDR traffic on Cortex-A53!
+constexpr int kMicroBatch = 8; // Processes 8 samples per w1/gW1 sweep -> 8x less L2/DDR traffic on Cortex-A53
 constexpr int kMaxSynthCore = 36;
 
 constexpr uint32_t kKindNegPack = 0;
@@ -149,8 +158,6 @@ struct TopKHeap {
     }
 };
 
-// Extract compact 768-byte (96*2 floats) dequant-norm affine transform from the 96 KB LUT
-// using the full [0..254] span so float32 ULP rounding is not amplified 254x.
 static inline void extractAffineFromLut(
     const float* __restrict lut,
     float* __restrict normBias,
@@ -164,7 +171,6 @@ static inline void extractAffineFromLut(
     }
 }
 
-// 4-wide NEON uint8 -> normalized float32 decode (768-byte L1-hot coefficients, zero LUT gather misses).
 static inline void dequantNormFrame(
     const uint8_t* __restrict src,
     const float* __restrict normBias,
@@ -212,6 +218,25 @@ static inline void projectFloatFrame(
     vst1q_f32(dst + 4, vmaxq_f32(p1, zero));
     vst1q_f32(dst + 8, vmaxq_f32(p2, zero));
     vst1q_f32(dst + 12, vmaxq_f32(p3, zero));
+#elif USE_SSE
+    __m128 p0 = _mm_loadu_ps(pb + 0);
+    __m128 p1 = _mm_loadu_ps(pb + 4);
+    __m128 p2 = _mm_loadu_ps(pb + 8);
+    __m128 p3 = _mm_loadu_ps(pb + 12);
+    const float* w = pw;
+    for (int c = 0; c < kChannels; ++c) {
+        __m128 vx = _mm_set1_ps(src[c]);
+        p0 = _mm_add_ps(p0, _mm_mul_ps(vx, _mm_loadu_ps(w + 0)));
+        p1 = _mm_add_ps(p1, _mm_mul_ps(vx, _mm_loadu_ps(w + 4)));
+        p2 = _mm_add_ps(p2, _mm_mul_ps(vx, _mm_loadu_ps(w + 8)));
+        p3 = _mm_add_ps(p3, _mm_mul_ps(vx, _mm_loadu_ps(w + 12)));
+        w += kProjDim;
+    }
+    __m128 zero = _mm_setzero_ps();
+    _mm_storeu_ps(dst + 0, _mm_max_ps(p0, zero));
+    _mm_storeu_ps(dst + 4, _mm_max_ps(p1, zero));
+    _mm_storeu_ps(dst + 8, _mm_max_ps(p2, zero));
+    _mm_storeu_ps(dst + 12, _mm_max_ps(p3, zero));
 #else
     for (int k = 0; k < kProjDim; ++k) dst[k] = pb[k];
     for (int c = 0; c < kChannels; ++c) {
@@ -223,17 +248,127 @@ static inline void projectFloatFrame(
 #endif
 }
 
-static inline void projectQuantizedFrameAffine(
-    const uint8_t* __restrict data,
+// Pre-fuses channel affine normalization (normBias, normScale) into (pw, pb) once per scan,
+// eliminating the 384-byte intermediate tmp[96] buffer and 192 per-frame affine FP operations.
+static inline void prepareFusedQuantProjection(
     const float* __restrict normBias,
     const float* __restrict normScale,
     const float* __restrict pw,
     const float* __restrict pb,
+    float* __restrict pwFused,
+    float* __restrict pbFused
+) {
+    double acc[kProjDim];
+    for (int k = 0; k < kProjDim; ++k) acc[k] = static_cast<double>(pb[k]);
+    for (int c = 0; c < kChannels; ++c) {
+        double b = static_cast<double>(normBias[c]);
+        float s = normScale[c];
+        const float* w = pw + c * kProjDim;
+        float* wf = pwFused + c * kProjDim;
+        for (int k = 0; k < kProjDim; ++k) {
+            acc[k] += b * static_cast<double>(w[k]);
+            wf[k] = s * w[k];
+        }
+    }
+    for (int k = 0; k < kProjDim; ++k) pbFused[k] = static_cast<float>(acc[k]);
+}
+
+static inline void projectQuantizedFrameFused(
+    const uint8_t* __restrict src,
+    const float* __restrict pwFused,
+    const float* __restrict pbFused,
     float* __restrict dst
 ) {
-    alignas(16) float tmp[kChannels];
-    dequantNormFrame(data, normBias, normScale, tmp);
-    projectFloatFrame(tmp, pw, pb, dst);
+#if USE_NEON
+    float32x4_t p0 = vld1q_f32(pbFused + 0);
+    float32x4_t p1 = vld1q_f32(pbFused + 4);
+    float32x4_t p2 = vld1q_f32(pbFused + 8);
+    float32x4_t p3 = vld1q_f32(pbFused + 12);
+    const float* w = pwFused;
+    for (int c = 0; c < kChannels; c += 8) {
+        uint8x8_t u8 = vld1_u8(src + c);
+        uint16x8_t u16 = vmovl_u8(u8);
+        float32x4_t fLo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16)));
+        float32x4_t fHi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(u16)));
+
+        float32x2_t lo01 = vget_low_f32(fLo);
+        float32x2_t lo23 = vget_high_f32(fLo);
+        p0 = vmlaq_lane_f32(p0, vld1q_f32(w + 0), lo01, 0);
+        p1 = vmlaq_lane_f32(p1, vld1q_f32(w + 4), lo01, 0);
+        p2 = vmlaq_lane_f32(p2, vld1q_f32(w + 8), lo01, 0);
+        p3 = vmlaq_lane_f32(p3, vld1q_f32(w + 12), lo01, 0);
+
+        p0 = vmlaq_lane_f32(p0, vld1q_f32(w + 16), lo01, 1);
+        p1 = vmlaq_lane_f32(p1, vld1q_f32(w + 20), lo01, 1);
+        p2 = vmlaq_lane_f32(p2, vld1q_f32(w + 24), lo01, 1);
+        p3 = vmlaq_lane_f32(p3, vld1q_f32(w + 28), lo01, 1);
+
+        p0 = vmlaq_lane_f32(p0, vld1q_f32(w + 32), lo23, 0);
+        p1 = vmlaq_lane_f32(p1, vld1q_f32(w + 36), lo23, 0);
+        p2 = vmlaq_lane_f32(p2, vld1q_f32(w + 40), lo23, 0);
+        p3 = vmlaq_lane_f32(p3, vld1q_f32(w + 44), lo23, 0);
+
+        p0 = vmlaq_lane_f32(p0, vld1q_f32(w + 48), lo23, 1);
+        p1 = vmlaq_lane_f32(p1, vld1q_f32(w + 52), lo23, 1);
+        p2 = vmlaq_lane_f32(p2, vld1q_f32(w + 56), lo23, 1);
+        p3 = vmlaq_lane_f32(p3, vld1q_f32(w + 60), lo23, 1);
+
+        float32x2_t hi01 = vget_low_f32(fHi);
+        float32x2_t hi23 = vget_high_f32(fHi);
+        p0 = vmlaq_lane_f32(p0, vld1q_f32(w + 64), hi01, 0);
+        p1 = vmlaq_lane_f32(p1, vld1q_f32(w + 68), hi01, 0);
+        p2 = vmlaq_lane_f32(p2, vld1q_f32(w + 72), hi01, 0);
+        p3 = vmlaq_lane_f32(p3, vld1q_f32(w + 76), hi01, 0);
+
+        p0 = vmlaq_lane_f32(p0, vld1q_f32(w + 80), hi01, 1);
+        p1 = vmlaq_lane_f32(p1, vld1q_f32(w + 84), hi01, 1);
+        p2 = vmlaq_lane_f32(p2, vld1q_f32(w + 88), hi01, 1);
+        p3 = vmlaq_lane_f32(p3, vld1q_f32(w + 92), hi01, 1);
+
+        p0 = vmlaq_lane_f32(p0, vld1q_f32(w + 96), hi23, 0);
+        p1 = vmlaq_lane_f32(p1, vld1q_f32(w + 100), hi23, 0);
+        p2 = vmlaq_lane_f32(p2, vld1q_f32(w + 104), hi23, 0);
+        p3 = vmlaq_lane_f32(p3, vld1q_f32(w + 108), hi23, 0);
+
+        p0 = vmlaq_lane_f32(p0, vld1q_f32(w + 112), hi23, 1);
+        p1 = vmlaq_lane_f32(p1, vld1q_f32(w + 116), hi23, 1);
+        p2 = vmlaq_lane_f32(p2, vld1q_f32(w + 120), hi23, 1);
+        p3 = vmlaq_lane_f32(p3, vld1q_f32(w + 124), hi23, 1);
+        w += 128;
+    }
+    float32x4_t zero = vdupq_n_f32(0.0f);
+    vst1q_f32(dst + 0, vmaxq_f32(p0, zero));
+    vst1q_f32(dst + 4, vmaxq_f32(p1, zero));
+    vst1q_f32(dst + 8, vmaxq_f32(p2, zero));
+    vst1q_f32(dst + 12, vmaxq_f32(p3, zero));
+#elif USE_SSE
+    __m128 p0 = _mm_load_ps(pbFused + 0);
+    __m128 p1 = _mm_load_ps(pbFused + 4);
+    __m128 p2 = _mm_load_ps(pbFused + 8);
+    __m128 p3 = _mm_load_ps(pbFused + 12);
+    const float* w = pwFused;
+    for (int c = 0; c < kChannels; ++c) {
+        __m128 vx = _mm_set1_ps(static_cast<float>(src[c]));
+        p0 = _mm_add_ps(p0, _mm_mul_ps(vx, _mm_load_ps(w + 0)));
+        p1 = _mm_add_ps(p1, _mm_mul_ps(vx, _mm_load_ps(w + 4)));
+        p2 = _mm_add_ps(p2, _mm_mul_ps(vx, _mm_load_ps(w + 8)));
+        p3 = _mm_add_ps(p3, _mm_mul_ps(vx, _mm_load_ps(w + 12)));
+        w += kProjDim;
+    }
+    __m128 zero = _mm_setzero_ps();
+    _mm_storeu_ps(dst + 0, _mm_max_ps(p0, zero));
+    _mm_storeu_ps(dst + 4, _mm_max_ps(p1, zero));
+    _mm_storeu_ps(dst + 8, _mm_max_ps(p2, zero));
+    _mm_storeu_ps(dst + 12, _mm_max_ps(p3, zero));
+#else
+    for (int k = 0; k < kProjDim; ++k) dst[k] = pbFused[k];
+    for (int c = 0; c < kChannels; ++c) {
+        float x = static_cast<float>(src[c]);
+        const float* w = pwFused + c * kProjDim;
+        for (int k = 0; k < kProjDim; ++k) dst[k] += x * w[k];
+    }
+    for (int k = 0; k < kProjDim; ++k) if (dst[k] < 0.0f) dst[k] = 0.0f;
+#endif
 }
 
 static inline float scoreProjected(
@@ -244,14 +379,10 @@ static inline float scoreProjected(
     float b2
 ) {
 #if USE_NEON
-    float32x4_t h0 = vld1q_f32(b1 + 0);
-    float32x4_t h1 = vld1q_f32(b1 + 4);
-    float32x4_t h2 = vld1q_f32(b1 + 8);
-    float32x4_t h3 = vld1q_f32(b1 + 12);
-    float32x4_t h4 = vld1q_f32(b1 + 16);
-    float32x4_t h5 = vld1q_f32(b1 + 20);
-    float32x4_t h6 = vld1q_f32(b1 + 24);
-    float32x4_t h7 = vld1q_f32(b1 + 28);
+    float32x4_t h0 = vld1q_f32(b1 + 0), h1 = vld1q_f32(b1 + 4);
+    float32x4_t h2 = vld1q_f32(b1 + 8), h3 = vld1q_f32(b1 + 12);
+    float32x4_t h4 = vld1q_f32(b1 + 16), h5 = vld1q_f32(b1 + 20);
+    float32x4_t h6 = vld1q_f32(b1 + 24), h7 = vld1q_f32(b1 + 28);
     for (int i = 0; i < kProjInputs; ++i) {
         float pv = proj[i];
         if (pv == 0.0f) continue;
@@ -322,13 +453,15 @@ struct TrainerContext {
     std::vector<SynthSpec> synthSpecs;
     int totalNegPoolSize = 0;
 
-    // Model parameters & AdamW moments (16-byte aligned for NEON)
     alignas(16) float pw[kPwSize];
     alignas(16) float pb[kProjDim];
     alignas(16) float w1[kW1Size];
     alignas(16) float b1[kHiddenDim];
     alignas(16) float w2[kHiddenDim];
     float b2 = -1.5f;
+
+    alignas(16) float pwFused[kPwSize];
+    alignas(16) float pbFused[kProjDim];
 
     alignas(16) float mPw[kPwSize]{};
     alignas(16) float vPw[kPwSize]{};
@@ -344,7 +477,6 @@ struct TrainerContext {
     float vB2 = 0.0f;
     int adamStep = 0;
 
-    // Gradients
     alignas(16) float gPw[kPwSize];
     alignas(16) float gPb[kProjDim];
     alignas(16) float gW1[kW1Size];
@@ -352,7 +484,6 @@ struct TrainerContext {
     alignas(16) float gW2[kHiddenDim];
     float gB2 = 0.0f;
 
-    // 8-sample micro-batch scratch buffers (~62 KB total, keeps w1/gW1 sweeps 8x lower bandwidth!)
     alignas(16) float mbX[kMicroBatch][kInputs];
     alignas(16) float mbProj[kMicroBatch][kProjInputs];
     alignas(16) float mbProjMask[kMicroBatch][kProjInputs];
@@ -386,6 +517,16 @@ struct TrainerContext {
         std::memset(b1, 0, sizeof(b1));
         initGlorot(w2, kHiddenDim, kHiddenDim, 1);
         b2 = -1.5f;
+    }
+
+    void loadWarmWeights(const float* initW) {
+        int off = 0;
+        std::memcpy(pw, initW + off, sizeof(pw)); off += kPwSize;
+        std::memcpy(pb, initW + off, sizeof(pb)); off += kProjDim;
+        std::memcpy(w1, initW + off, sizeof(w1)); off += kW1Size;
+        std::memcpy(b1, initW + off, sizeof(b1)); off += kHiddenDim;
+        std::memcpy(w2, initW + off, sizeof(w2)); off += kHiddenDim;
+        b2 = initW[off];
     }
 
     inline void readNegPackWindow(int clipIdx, int stepOff, float* __restrict dst) const {
@@ -426,7 +567,6 @@ struct TrainerContext {
                 std::memcpy(dst, tmp, suffFloats * sizeof(float));
                 std::memcpy(dst + suffFloats, p + suffFloats, (kInputs - suffFloats) * sizeof(float));
             } else {
-                // op == 7: internal 1-mora substitution [cut .. cut2) replaced with speech/noise
                 readHandle(sp.negHandle, tmp, dst);
                 std::memcpy(dst, p, kInputs * sizeof(float));
                 int a = sp.cut * kChannels;
@@ -446,7 +586,6 @@ struct TrainerContext {
         }
         bool stretch = rng.nextFloat() < 0.55f;
         float rate = stretch ? (0.86f + rng.nextFloat() * 0.28f) : 1.0f;
-        // Mild cross-speaker mixup (18% prob, 12-27% mix) regularizes toward speaker-invariant phonetics.
         int spB = speakerIdx;
         if (numSpeakers > 1 && rng.nextFloat() < 0.18f) {
             spB = (speakerIdx + 1 + rng.nextInt(numSpeakers - 1)) % numSpeakers;
@@ -550,27 +689,15 @@ struct TrainerContext {
             float32x4_t vWB = vdupq_n_f32(wB);
             float32x4_t vWG = vdupq_n_f32(wBg);
             float32x4_t vNS = vdupq_n_f32(nScale);
-            if (hasBg) {
-                for (int i = 0; i < kInputs; i += 4) {
-                    float32x4_t v = vmlaq_f32(vmulq_f32(vld1q_f32(a + i), vWA), vld1q_f32(b + i), vWB);
-                    v = vmlaq_f32(v, vld1q_f32(tmpBg + i), vWG);
-                    int32_t lanes[4];
-                    ns ^= ns << 13; ns ^= ns >> 17; ns ^= ns << 5; lanes[0] = static_cast<int32_t>(ns);
-                    ns ^= ns << 13; ns ^= ns >> 17; ns ^= ns << 5; lanes[1] = static_cast<int32_t>(ns);
-                    ns ^= ns << 13; ns ^= ns >> 17; ns ^= ns << 5; lanes[2] = static_cast<int32_t>(ns);
-                    ns ^= ns << 13; ns ^= ns >> 17; ns ^= ns << 5; lanes[3] = static_cast<int32_t>(ns);
-                    vst1q_f32(dst + i, vmlaq_f32(v, vcvtq_f32_s32(vld1q_s32(lanes)), vNS));
-                }
-            } else {
-                for (int i = 0; i < kInputs; i += 4) {
-                    float32x4_t v = vmlaq_f32(vmulq_f32(vld1q_f32(a + i), vWA), vld1q_f32(b + i), vWB);
-                    int32_t lanes[4];
-                    ns ^= ns << 13; ns ^= ns >> 17; ns ^= ns << 5; lanes[0] = static_cast<int32_t>(ns);
-                    ns ^= ns << 13; ns ^= ns >> 17; ns ^= ns << 5; lanes[1] = static_cast<int32_t>(ns);
-                    ns ^= ns << 13; ns ^= ns >> 17; ns ^= ns << 5; lanes[2] = static_cast<int32_t>(ns);
-                    ns ^= ns << 13; ns ^= ns >> 17; ns ^= ns << 5; lanes[3] = static_cast<int32_t>(ns);
-                    vst1q_f32(dst + i, vmlaq_f32(v, vcvtq_f32_s32(vld1q_s32(lanes)), vNS));
-                }
+            for (int i = 0; i < kInputs; i += 4) {
+                float32x4_t v = vmlaq_f32(vmulq_f32(vld1q_f32(a + i), vWA), vld1q_f32(b + i), vWB);
+                if (hasBg) v = vmlaq_f32(v, vld1q_f32(tmpBg + i), vWG);
+                int32_t lanes[4];
+                ns ^= ns << 13; ns ^= ns >> 17; ns ^= ns << 5; lanes[0] = static_cast<int32_t>(ns);
+                ns ^= ns << 13; ns ^= ns >> 17; ns ^= ns << 5; lanes[1] = static_cast<int32_t>(ns);
+                ns ^= ns << 13; ns ^= ns >> 17; ns ^= ns << 5; lanes[2] = static_cast<int32_t>(ns);
+                ns ^= ns << 13; ns ^= ns >> 17; ns ^= ns << 5; lanes[3] = static_cast<int32_t>(ns);
+                vst1q_f32(dst + i, vmlaq_f32(v, vcvtq_f32_s32(vld1q_s32(lanes)), vNS));
             }
 #else
             for (int i = 0; i < kInputs; ++i) {
@@ -603,16 +730,11 @@ struct TrainerContext {
         }
     }
 
-    /**
-     * Runs forward + backward on [mCount] (<= 8) samples together so the 32 KB `w1` and `gW1`
-     * matrices are streamed from L2/RAM ONCE per 8 samples instead of ONCE per sample (8x lower memory bandwidth!).
-     */
     void trainMicroBatch(int mCount, float invBatch) {
         constexpr float invKeepIn = 1.0f / (1.0f - kInputDropout);
         constexpr float invKeepProj = 1.0f / (1.0f - kProjDropout);
         constexpr float invKeepHid = 1.0f / (1.0f - kHiddenDropout);
 
-        // Phase A: SpatialDropout1D + Shared-Frame Projection for all mCount samples (pw is only 6 KB -> 100% L1!)
         for (int m = 0; m < mCount; ++m) {
             int nKept = 0;
             int* kept = mbKeptCh[m];
@@ -646,6 +768,24 @@ struct TrainerContext {
                 vst1q_f32(pRow + 4, p1);
                 vst1q_f32(pRow + 8, p2);
                 vst1q_f32(pRow + 12, p3);
+#elif USE_SSE
+                __m128 p0 = _mm_load_ps(pb + 0);
+                __m128 p1 = _mm_load_ps(pb + 4);
+                __m128 p2 = _mm_load_ps(pb + 8);
+                __m128 p3 = _mm_load_ps(pb + 12);
+                for (int ki = 0; ki < nKept; ++ki) {
+                    int c = kept[ki];
+                    __m128 vx = _mm_set1_ps(xRow[c] * invKeepIn);
+                    const float* w = pw + c * kProjDim;
+                    p0 = _mm_add_ps(p0, _mm_mul_ps(vx, _mm_load_ps(w + 0)));
+                    p1 = _mm_add_ps(p1, _mm_mul_ps(vx, _mm_load_ps(w + 4)));
+                    p2 = _mm_add_ps(p2, _mm_mul_ps(vx, _mm_load_ps(w + 8)));
+                    p3 = _mm_add_ps(p3, _mm_mul_ps(vx, _mm_load_ps(w + 12)));
+                }
+                _mm_store_ps(pRow + 0, p0);
+                _mm_store_ps(pRow + 4, p1);
+                _mm_store_ps(pRow + 8, p2);
+                _mm_store_ps(pRow + 12, p3);
 #else
                 std::memcpy(pRow, pb, kProjDim * sizeof(float));
                 for (int ki = 0; ki < nKept; ++ki) {
@@ -669,7 +809,6 @@ struct TrainerContext {
             std::memcpy(mbHid[m], b1, kHiddenDim * sizeof(float));
         }
 
-        // Phase B: Micro-batched Forward Hidden — streams each w1[i] row ONCE for all mCount samples!
         for (int i = 0; i < kProjInputs; ++i) {
             const float* w = w1 + i * kHiddenDim;
 #if USE_NEON
@@ -678,14 +817,10 @@ struct TrainerContext {
                 if (mbProj[m][i] != 0.0f) { anyNonZero = true; break; }
             }
             if (!anyNonZero) continue;
-            float32x4_t w0 = vld1q_f32(w + 0);
-            float32x4_t w1v = vld1q_f32(w + 4);
-            float32x4_t w2v = vld1q_f32(w + 8);
-            float32x4_t w3 = vld1q_f32(w + 12);
-            float32x4_t w4 = vld1q_f32(w + 16);
-            float32x4_t w5 = vld1q_f32(w + 20);
-            float32x4_t w6 = vld1q_f32(w + 24);
-            float32x4_t w7 = vld1q_f32(w + 28);
+            float32x4_t w0 = vld1q_f32(w + 0), w1v = vld1q_f32(w + 4);
+            float32x4_t w2v = vld1q_f32(w + 8), w3 = vld1q_f32(w + 12);
+            float32x4_t w4 = vld1q_f32(w + 16), w5 = vld1q_f32(w + 20);
+            float32x4_t w6 = vld1q_f32(w + 24), w7 = vld1q_f32(w + 28);
             for (int m = 0; m < mCount; ++m) {
                 float pv = mbProj[m][i];
                 if (pv == 0.0f) continue;
@@ -710,7 +845,6 @@ struct TrainerContext {
 #endif
         }
 
-        // Phase C: Hidden ReLU + Dropout + Output Sigmoid + Backward Output -> Hidden
         bool anyMicroActive = false;
         for (int m = 0; m < mCount; ++m) {
             float* h = mbHid[m];
@@ -751,7 +885,6 @@ struct TrainerContext {
         }
         if (!anyMicroActive) return;
 
-        // Phase D: Micro-batched Backward Hidden — streams each w1[i] and gW1[i] ONCE for all mCount samples!
         for (int i = 0; i < kProjInputs; ++i) {
             bool anyActive = false;
             for (int m = 0; m < mCount; ++m) {
@@ -822,7 +955,6 @@ struct TrainerContext {
 #endif
         }
 
-        // Phase E: Flipped NEON Backward Projection (gPw is 6 KB -> 100% L1!)
         for (int m = 0; m < mCount; ++m) {
             if (!mbAnyHid[m]) continue;
             const float* dpMat = mbDProj[m];
@@ -830,10 +962,8 @@ struct TrainerContext {
             const int* kept = mbKeptCh[m];
             int nKept = mbNKept[m];
 #if USE_NEON
-            float32x4_t pb0 = vld1q_f32(gPb + 0);
-            float32x4_t pb1 = vld1q_f32(gPb + 4);
-            float32x4_t pb2 = vld1q_f32(gPb + 8);
-            float32x4_t pb3 = vld1q_f32(gPb + 12);
+            float32x4_t pb0 = vld1q_f32(gPb + 0), pb1 = vld1q_f32(gPb + 4);
+            float32x4_t pb2 = vld1q_f32(gPb + 8), pb3 = vld1q_f32(gPb + 12);
             int activeSteps[kSteps];
             int nActSteps = 0;
             for (int s = 0; s < kSteps; ++s) {
@@ -848,19 +978,15 @@ struct TrainerContext {
                 }
                 if (any) activeSteps[nActSteps++] = s;
             }
-            vst1q_f32(gPb + 0, pb0);
-            vst1q_f32(gPb + 4, pb1);
-            vst1q_f32(gPb + 8, pb2);
-            vst1q_f32(gPb + 12, pb3);
+            vst1q_f32(gPb + 0, pb0); vst1q_f32(gPb + 4, pb1);
+            vst1q_f32(gPb + 8, pb2); vst1q_f32(gPb + 12, pb3);
             if (nActSteps == 0) continue;
 
             for (int ki = 0; ki < nKept; ++ki) {
                 int c = kept[ki];
                 float* gw = gPw + c * kProjDim;
-                float32x4_t g0 = vld1q_f32(gw + 0);
-                float32x4_t g1 = vld1q_f32(gw + 4);
-                float32x4_t g2 = vld1q_f32(gw + 8);
-                float32x4_t g3 = vld1q_f32(gw + 12);
+                float32x4_t g0 = vld1q_f32(gw + 0), g1 = vld1q_f32(gw + 4);
+                float32x4_t g2 = vld1q_f32(gw + 8), g3 = vld1q_f32(gw + 12);
                 for (int si = 0; si < nActSteps; ++si) {
                     int s = activeSteps[si];
                     float32x4_t vx = vdupq_n_f32(xMat[s * kChannels + c] * invKeepIn);
@@ -870,10 +996,8 @@ struct TrainerContext {
                     g2 = vmlaq_f32(g2, vx, vld1q_f32(dpRow + 8));
                     g3 = vmlaq_f32(g3, vx, vld1q_f32(dpRow + 12));
                 }
-                vst1q_f32(gw + 0, g0);
-                vst1q_f32(gw + 4, g1);
-                vst1q_f32(gw + 8, g2);
-                vst1q_f32(gw + 12, g3);
+                vst1q_f32(gw + 0, g0); vst1q_f32(gw + 4, g1);
+                vst1q_f32(gw + 8, g2); vst1q_f32(gw + 12, g3);
             }
 #else
             for (int s = 0; s < kSteps; ++s) {
@@ -902,6 +1026,70 @@ struct TrainerContext {
         float invBc2,
         float decay
     ) {
+#if USE_NEON
+        float32x4_t c09 = vdupq_n_f32(0.9f);
+        float32x4_t c01 = vdupq_n_f32(0.1f);
+        float32x4_t c999 = vdupq_n_f32(0.999f);
+        float32x4_t c001 = vdupq_n_f32(0.001f);
+        float32x4_t vLr = vdupq_n_f32(lr);
+        float32x4_t vInvBc1 = vdupq_n_f32(invBc1);
+        float32x4_t vInvBc2 = vdupq_n_f32(invBc2);
+        float32x4_t vDecay = vdupq_n_f32(decay);
+        float32x4_t vTiny = vdupq_n_f32(1e-16f);
+        int i = 0;
+        for (; i + 4 <= n; i += 4) {
+            float32x4_t gi = vld1q_f32(g + i);
+            float32x4_t mi = vmlaq_f32(vmulq_f32(c09, vld1q_f32(m + i)), c01, gi);
+            float32x4_t vi = vmlaq_f32(vmulq_f32(c999, vld1q_f32(v + i)), c001, vmulq_f32(gi, gi));
+            vst1q_f32(m + i, mi);
+            vst1q_f32(v + i, vi);
+            float32x4_t pi = vld1q_f32(p + i);
+            float32x4_t vhat = vaddq_f32(vmulq_f32(vi, vInvBc2), vTiny);
+            float32x4_t rsq = vrsqrteq_f32(vhat);
+            rsq = vmulq_f32(rsq, vrsqrtsq_f32(vmulq_f32(vhat, rsq), rsq));
+            rsq = vmulq_f32(rsq, vrsqrtsq_f32(vmulq_f32(vhat, rsq), rsq));
+            float32x4_t step = vmlaq_f32(vmulq_f32(vmulq_f32(mi, vInvBc1), rsq), vDecay, pi);
+            vst1q_f32(p + i, vmlsq_f32(pi, vLr, step));
+        }
+        for (; i < n; ++i) {
+            float gi = g[i];
+            float mi = 0.9f * m[i] + 0.1f * gi;
+            float vi = 0.999f * v[i] + 0.001f * gi * gi;
+            m[i] = mi;
+            v[i] = vi;
+            p[i] -= lr * ((mi * invBc1) / (std::sqrt(vi * invBc2) + 1e-8f) + decay * p[i]);
+        }
+#elif USE_SSE
+        __m128 c09 = _mm_set1_ps(0.9f);
+        __m128 c01 = _mm_set1_ps(0.1f);
+        __m128 c999 = _mm_set1_ps(0.999f);
+        __m128 c001 = _mm_set1_ps(0.001f);
+        __m128 vLr = _mm_set1_ps(lr);
+        __m128 vInvBc1 = _mm_set1_ps(invBc1);
+        __m128 vInvBc2 = _mm_set1_ps(invBc2);
+        __m128 vDecay = _mm_set1_ps(decay);
+        __m128 vEps = _mm_set1_ps(1e-8f);
+        int i = 0;
+        for (; i + 4 <= n; i += 4) {
+            __m128 gi = _mm_load_ps(g + i);
+            __m128 mi = _mm_add_ps(_mm_mul_ps(c09, _mm_load_ps(m + i)), _mm_mul_ps(c01, gi));
+            __m128 vi = _mm_add_ps(_mm_mul_ps(c999, _mm_load_ps(v + i)), _mm_mul_ps(c001, _mm_mul_ps(gi, gi)));
+            _mm_store_ps(m + i, mi);
+            _mm_store_ps(v + i, vi);
+            __m128 pi = _mm_load_ps(p + i);
+            __m128 denom = _mm_add_ps(_mm_sqrt_ps(_mm_mul_ps(vi, vInvBc2)), vEps);
+            __m128 step = _mm_add_ps(_mm_div_ps(_mm_mul_ps(mi, vInvBc1), denom), _mm_mul_ps(vDecay, pi));
+            _mm_store_ps(p + i, _mm_sub_ps(pi, _mm_mul_ps(vLr, step)));
+        }
+        for (; i < n; ++i) {
+            float gi = g[i];
+            float mi = 0.9f * m[i] + 0.1f * gi;
+            float vi = 0.999f * v[i] + 0.001f * gi * gi;
+            m[i] = mi;
+            v[i] = vi;
+            p[i] -= lr * ((mi * invBc1) / (std::sqrt(vi * invBc2) + 1e-8f) + decay * p[i]);
+        }
+#else
         for (int i = 0; i < n; ++i) {
             float gi = g[i];
             float mi = 0.9f * m[i] + 0.1f * gi;
@@ -910,6 +1098,7 @@ struct TrainerContext {
             v[i] = vi;
             p[i] -= lr * ((mi * invBc1) / (std::sqrt(vi * invBc2) + 1e-8f) + decay * p[i]);
         }
+#endif
     }
 
     void stepAdamW(float lr) {
@@ -931,13 +1120,13 @@ struct TrainerContext {
         TopKHeap realHeap(std::min(realQuota, realPoolSize));
         TopKHeap synthHeap(std::min(synthQuota, static_cast<int>(synthSpecs.size())));
         float* buf = clipProjBuf.data();
+        prepareFusedQuantProjection(normBias, normScale, pw, pb, pwFused, pbFused);
 
-        // 1. Streaming NEON projection on all negPack train clips (stride 2) using L1-hot 768-byte affine decode
         for (int ci = 0; ci < trainClipCount; ++ci) {
             int steps = trainSteps[ci];
             const uint8_t* src = negBytes + trainStarts[ci];
             for (int s = 0; s < steps; ++s) {
-                projectQuantizedFrameAffine(src + s * kChannels, normBias, normScale, pw, pb, buf + s * kProjDim);
+                projectQuantizedFrameFused(src + s * kChannels, pwFused, pbFused, buf + s * kProjDim);
             }
             for (int s = 0; s + kSteps <= steps; s += 2) {
                 float sc = scoreProjected(buf + s * kProjDim, w1, b1, w2, b2);
@@ -945,7 +1134,6 @@ struct TrainerContext {
             }
         }
 
-        // 2. Streaming NEON projection on all local clips
         for (int ci = 0; ci < localClipCount; ++ci) {
             int steps = localSteps[ci];
             const float* src = localClips + localOffsets[ci];
@@ -958,7 +1146,6 @@ struct TrainerContext {
             }
         }
 
-        // 3. Stratified quota for virtual synthetic 1-mora / internal-swap hard negatives
         int synthN = static_cast<int>(synthSpecs.size());
         for (int si = 0; si < synthN; ++si) {
             uint32_t h = packHandle(kKindSynth, static_cast<uint32_t>(si));
@@ -1029,6 +1216,7 @@ struct TrainerContext {
         jobject progressObj,
         jmethodID progressMethod
     ) {
+        if (epochs <= 0) return true;
         int total = posCount + static_cast<int>(negHandles.size());
         if (total <= 0) return true;
         std::vector<int> order(total);
@@ -1087,17 +1275,15 @@ struct TrainerContext {
     }
 };
 
-} // namespace
-
-extern "C" JNIEXPORT jint JNICALL
-Java_jp_nuits_echomuse_customwake_NativeWakeTrainer_nativeTrainSingleHead(
+static jint runNativeTrainHead(
     JNIEnv* env,
-    jclass /*clazz*/,
     jint seed,
     jbyteArray jNegPackBytes,
     jintArray jTrainClipStarts,
     jintArray jTrainClipSteps,
     jfloatArray jNormLut,
+    jfloatArray jNormBias,
+    jfloatArray jNormScale,
     jfloatArray jSpeakerWindows,
     jintArray jSpeakerWinCounts,
     jfloatArray jCorePos,
@@ -1114,6 +1300,7 @@ Java_jp_nuits_echomuse_customwake_NativeWakeTrainer_nativeTrainSingleHead(
     jint stage1Epochs,
     jint stage2Epochs,
     jint stage3Epochs,
+    jfloatArray jInitWeights,
     jfloatArray jOutWeights,
     jintArray jCancelFlag,
     jobject progressCallback
@@ -1138,8 +1325,23 @@ Java_jp_nuits_echomuse_customwake_NativeWakeTrainer_nativeTrainSingleHead(
         env->GetIntArrayRegion(jTrainClipSteps, 0, trainClipCount, trainSteps.data());
     }
 
-    std::vector<float> lut(kChannels * 256);
-    env->GetFloatArrayRegion(jNormLut, 0, kChannels * 256, lut.data());
+    TrainerContext ctx(static_cast<uint32_t>(seed));
+    ctx.negBytes = reinterpret_cast<const uint8_t*>(rawNeg);
+    ctx.trainStarts = trainStarts.data();
+    ctx.trainSteps = trainSteps.data();
+    ctx.trainClipCount = trainClipCount;
+
+    if (jNormBias != nullptr && jNormScale != nullptr) {
+        env->GetFloatArrayRegion(jNormBias, 0, kChannels, ctx.normBias);
+        env->GetFloatArrayRegion(jNormScale, 0, kChannels, ctx.normScale);
+    } else if (jNormLut != nullptr) {
+        std::vector<float> lut(kChannels * 256);
+        env->GetFloatArrayRegion(jNormLut, 0, kChannels * 256, lut.data());
+        extractAffineFromLut(lut.data(), ctx.normBias, ctx.normScale);
+    } else {
+        env->ReleaseByteArrayElements(jNegPackBytes, rawNeg, JNI_ABORT);
+        return -4;
+    }
 
     int numSpeakers = env->GetArrayLength(jSpeakerWinCounts);
     std::vector<int32_t> spCounts(numSpeakers);
@@ -1171,13 +1373,6 @@ Java_jp_nuits_echomuse_customwake_NativeWakeTrainer_nativeTrainSingleHead(
     if (localFloatLen > 0) {
         env->GetFloatArrayRegion(jLocalClips, 0, localFloatLen, localClips.data());
     }
-
-    TrainerContext ctx(static_cast<uint32_t>(seed));
-    ctx.negBytes = reinterpret_cast<const uint8_t*>(rawNeg);
-    ctx.trainStarts = trainStarts.data();
-    ctx.trainSteps = trainSteps.data();
-    ctx.trainClipCount = trainClipCount;
-    extractAffineFromLut(lut.data(), ctx.normBias, ctx.normScale);
 
     ctx.speakerWins = speakerWins.data();
     ctx.numSpeakers = numSpeakers;
@@ -1235,8 +1430,6 @@ Java_jp_nuits_echomuse_customwake_NativeWakeTrainer_nativeTrainSingleHead(
         ctx.synthSpecs.push_back({0, ci, 0, 0, 0});
         for (int op = 1; op <= 4; ++op) ctx.synthSpecs.push_back({op, ci, 0, 0, 0});
         if (!splicePool.empty()) {
-            // Balanced 3-way mora splicing (17 total/core):
-            // 3 half-word pairs (5..8) + 2 deep near-miss pairs (9..10) + 3 internal 1-mora swaps (4 frames)
             for (int k = 0; k < 3; ++k) {
                 uint32_t nh = splicePool[ctx.rng.nextInt(static_cast<int>(splicePool.size()))];
                 int cut = 5 + ctx.rng.nextInt(4);
@@ -1253,7 +1446,7 @@ Java_jp_nuits_echomuse_customwake_NativeWakeTrainer_nativeTrainSingleHead(
             }
             for (int k = 0; k < 3; ++k) {
                 uint32_t nh = splicePool[ctx.rng.nextInt(static_cast<int>(splicePool.size()))];
-                int c1 = 5 + ctx.rng.nextInt(3); // 5..7
+                int c1 = 5 + ctx.rng.nextInt(3);
                 int c2 = std::min(kSteps - 2, c1 + 4);
                 ctx.synthSpecs.push_back({7, ci, nh, c1, c2});
             }
@@ -1263,26 +1456,39 @@ Java_jp_nuits_echomuse_customwake_NativeWakeTrainer_nativeTrainSingleHead(
         ctx.genHandles.size() + ctx.hhHandles.size() + ctx.talkHandles.size() +
         ctx.simHandles.size() + ctx.synthSpecs.size());
 
-    ctx.initWeights();
+    if (jInitWeights != nullptr && env->GetArrayLength(jInitWeights) >= kTotalWeights) {
+        std::vector<float> initW(kTotalWeights);
+        env->GetFloatArrayRegion(jInitWeights, 0, kTotalWeights, initW.data());
+        ctx.loadWarmWeights(initW.data());
+    } else {
+        ctx.initWeights();
+    }
 
     jint resultCode = 0;
     do {
-        auto s1Neg = ctx.buildStageNegatives(nullptr, 840, true);
-        if (!ctx.fitStage(posTarget, s1Neg, 0.0024f, 0.0012f, stage1Epochs, env, jCancelFlag, progressCallback, onEpochMethod)) {
-            resultCode = 1;
-            break;
+        if (stage1Epochs > 0) {
+            auto s1Neg = ctx.buildStageNegatives(nullptr, 840, true);
+            if (!ctx.fitStage(posTarget, s1Neg, 0.0024f, 0.0012f, stage1Epochs, env, jCancelFlag, progressCallback, onEpochMethod)) {
+                resultCode = 1;
+                break;
+            }
         }
-        auto hard1 = ctx.mineTopHardNegatives(500, 180);
-        auto s2Neg = ctx.buildStageNegatives(&hard1, 0, false);
-        if (!ctx.fitStage(posTarget + 60, s2Neg, 0.0011f, 0.00055f, stage2Epochs, env, jCancelFlag, progressCallback, onEpochMethod)) {
-            resultCode = 1;
-            break;
+        if (stage2Epochs > 0) {
+            auto hard1 = ctx.mineTopHardNegatives(500, 180);
+            auto s2Neg = ctx.buildStageNegatives(&hard1, 0, false);
+            if (!ctx.fitStage(posTarget + 60, s2Neg, 0.0011f, 0.00055f, stage2Epochs, env, jCancelFlag, progressCallback, onEpochMethod)) {
+                resultCode = 1;
+                break;
+            }
         }
-        auto hard2 = ctx.mineTopHardNegatives(500, 180);
-        auto s3Neg = ctx.buildStageNegatives(&hard2, 0, false);
-        if (!ctx.fitStage(posTarget + 60, s3Neg, 0.00050f, 0.00015f, stage3Epochs, env, jCancelFlag, progressCallback, onEpochMethod)) {
-            resultCode = 1;
-            break;
+        if (stage3Epochs > 0) {
+            auto hard2 = ctx.mineTopHardNegatives(500, 180);
+            auto s3Neg = ctx.buildStageNegatives(&hard2, 0, false);
+            float lrStart3 = (stage1Epochs == 0 && stage2Epochs == 0) ? 0.00075f : 0.00050f;
+            if (!ctx.fitStage(posTarget + 60, s3Neg, lrStart3, 0.00015f, stage3Epochs, env, jCancelFlag, progressCallback, onEpochMethod)) {
+                resultCode = 1;
+                break;
+            }
         }
 
         std::vector<float> packed(kTotalWeights);
@@ -1298,6 +1504,88 @@ Java_jp_nuits_echomuse_customwake_NativeWakeTrainer_nativeTrainSingleHead(
 
     env->ReleaseByteArrayElements(jNegPackBytes, rawNeg, JNI_ABORT);
     return resultCode;
+}
+
+} // namespace
+
+extern "C" JNIEXPORT jint JNICALL
+Java_jp_nuits_echomuse_customwake_NativeWakeTrainer_nativeTrainSingleHead(
+    JNIEnv* env,
+    jclass /*clazz*/,
+    jint seed,
+    jbyteArray jNegPackBytes,
+    jintArray jTrainClipStarts,
+    jintArray jTrainClipSteps,
+    jfloatArray jNormLut,
+    jfloatArray jSpeakerWindows,
+    jintArray jSpeakerWinCounts,
+    jfloatArray jCorePos,
+    jint coreCount,
+    jint alignedSpeechEnd,
+    jfloatArray jBgFrame,
+    jfloatArray jLocalClips,
+    jintArray jLocalClipOffsets,
+    jintArray jLocalClipSteps,
+    jint hhClipCount,
+    jint talkClipCount,
+    jint simClipCount,
+    jint posTarget,
+    jint stage1Epochs,
+    jint stage2Epochs,
+    jint stage3Epochs,
+    jfloatArray jOutWeights,
+    jintArray jCancelFlag,
+    jobject progressCallback
+) {
+    return runNativeTrainHead(
+        env, seed, jNegPackBytes, jTrainClipStarts, jTrainClipSteps,
+        jNormLut, nullptr, nullptr,
+        jSpeakerWindows, jSpeakerWinCounts, jCorePos, coreCount, alignedSpeechEnd, jBgFrame,
+        jLocalClips, jLocalClipOffsets, jLocalClipSteps, hhClipCount, talkClipCount, simClipCount,
+        posTarget, stage1Epochs, stage2Epochs, stage3Epochs,
+        nullptr, jOutWeights, jCancelFlag, progressCallback
+    );
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_jp_nuits_echomuse_customwake_NativeWakeTrainer_nativeTrainHead(
+    JNIEnv* env,
+    jclass /*clazz*/,
+    jint seed,
+    jbyteArray jNegPackBytes,
+    jintArray jTrainClipStarts,
+    jintArray jTrainClipSteps,
+    jfloatArray jNormBias,
+    jfloatArray jNormScale,
+    jfloatArray jSpeakerWindows,
+    jintArray jSpeakerWinCounts,
+    jfloatArray jCorePos,
+    jint coreCount,
+    jint alignedSpeechEnd,
+    jfloatArray jBgFrame,
+    jfloatArray jLocalClips,
+    jintArray jLocalClipOffsets,
+    jintArray jLocalClipSteps,
+    jint hhClipCount,
+    jint talkClipCount,
+    jint simClipCount,
+    jint posTarget,
+    jint stage1Epochs,
+    jint stage2Epochs,
+    jint stage3Epochs,
+    jfloatArray jInitWeights,
+    jfloatArray jOutWeights,
+    jintArray jCancelFlag,
+    jobject progressCallback
+) {
+    return runNativeTrainHead(
+        env, seed, jNegPackBytes, jTrainClipStarts, jTrainClipSteps,
+        nullptr, jNormBias, jNormScale,
+        jSpeakerWindows, jSpeakerWinCounts, jCorePos, coreCount, alignedSpeechEnd, jBgFrame,
+        jLocalClips, jLocalClipOffsets, jLocalClipSteps, hhClipCount, talkClipCount, simClipCount,
+        posTarget, stage1Epochs, stage2Epochs, stage3Epochs,
+        jInitWeights, jOutWeights, jCancelFlag, progressCallback
+    );
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -1340,6 +1628,10 @@ Java_jp_nuits_echomuse_customwake_NativeWakeTrainer_nativeScoreValPack(
     const float* w2 = b1 + kHiddenDim;
     float b2 = w2[kHiddenDim];
 
+    alignas(16) float pwFused[kPwSize];
+    alignas(16) float pbFused[kProjDim];
+    prepareFusedQuantProjection(normBias, normScale, pw, pb, pwFused, pbFused);
+
     int maxSteps = kSteps;
     for (int st : valSteps) if (st > maxSteps) maxSteps = st;
     std::vector<float> projBuf(maxSteps * kProjDim);
@@ -1351,13 +1643,115 @@ Java_jp_nuits_echomuse_customwake_NativeWakeTrainer_nativeScoreValPack(
         if (steps < kSteps) continue;
         const uint8_t* src = bytes + valStarts[vi];
         for (int s = 0; s < steps; ++s) {
-            projectQuantizedFrameAffine(src + s * kChannels, normBias, normScale, pw, pb, projBuf.data() + s * kProjDim);
+            projectQuantizedFrameFused(src + s * kChannels, pwFused, pbFused, projBuf.data() + s * kProjDim);
         }
         int numWins = steps - kSteps + 1;
         float prev = 0.0f;
         float best = 0.0f;
         for (int wi = 0; wi < numWins; ++wi) {
             float raw = scoreProjected(projBuf.data() + wi * kProjDim, w1, b1, w2, b2);
+            if (numWins == 1) {
+                best = raw;
+                break;
+            }
+            if (wi > 0) best = std::max(best, std::min(prev, raw));
+            prev = raw;
+        }
+        outScores[vi] = best;
+    }
+
+    if (valCount > 0) {
+        env->SetFloatArrayRegion(jOutScores, 0, valCount, outScores.data());
+    }
+    env->ReleaseByteArrayElements(jNegPackBytes, rawNeg, JNI_ABORT);
+    return 0;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_jp_nuits_echomuse_customwake_NativeWakeTrainer_nativeScoreValPackEnsemble(
+    JNIEnv* env,
+    jclass /*clazz*/,
+    jbyteArray jNegPackBytes,
+    jintArray jValClipStarts,
+    jintArray jValClipSteps,
+    jfloatArray jNormBias,
+    jfloatArray jNormScale,
+    jfloatArray jPackedHeads,
+    jint headCount,
+    jfloatArray jOutScores
+) {
+    if (headCount < 1 || headCount > 8) return -1;
+    if (env->GetArrayLength(jPackedHeads) < headCount * kTotalWeights) return -1;
+    int valCount = env->GetArrayLength(jValClipStarts);
+    if (env->GetArrayLength(jOutScores) < valCount) return -1;
+
+    jbyte* rawNeg = env->GetByteArrayElements(jNegPackBytes, nullptr);
+    if (!rawNeg) return -2;
+
+    std::vector<int32_t> valStarts(valCount);
+    std::vector<int32_t> valSteps(valCount);
+    if (valCount > 0) {
+        env->GetIntArrayRegion(jValClipStarts, 0, valCount, valStarts.data());
+        env->GetIntArrayRegion(jValClipSteps, 0, valCount, valSteps.data());
+    }
+
+    alignas(16) float normBias[kChannels];
+    alignas(16) float normScale[kChannels];
+    env->GetFloatArrayRegion(jNormBias, 0, kChannels, normBias);
+    env->GetFloatArrayRegion(jNormScale, 0, kChannels, normScale);
+
+    std::vector<float> weights(headCount * kTotalWeights);
+    env->GetFloatArrayRegion(jPackedHeads, 0, headCount * kTotalWeights, weights.data());
+
+    struct FusedHead {
+        alignas(16) float pwFused[kPwSize];
+        alignas(16) float pbFused[kProjDim];
+        const float* w1;
+        const float* b1;
+        const float* w2;
+        float b2;
+    };
+    std::vector<FusedHead> heads(headCount);
+    for (int h = 0; h < headCount; ++h) {
+        const float* base = weights.data() + h * kTotalWeights;
+        const float* pw = base;
+        const float* pb = pw + kPwSize;
+        heads[h].w1 = pb + kProjDim;
+        heads[h].b1 = heads[h].w1 + kW1Size;
+        heads[h].w2 = heads[h].b1 + kHiddenDim;
+        heads[h].b2 = heads[h].w2[kHiddenDim];
+        prepareFusedQuantProjection(normBias, normScale, pw, pb, heads[h].pwFused, heads[h].pbFused);
+    }
+
+    int maxSteps = kSteps;
+    for (int st : valSteps) if (st > maxSteps) maxSteps = st;
+    std::vector<float> projBuf(headCount * maxSteps * kProjDim);
+    std::vector<float> outScores(valCount, 0.0f);
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(rawNeg);
+
+    for (int vi = 0; vi < valCount; ++vi) {
+        int steps = valSteps[vi];
+        if (steps < kSteps) continue;
+        const uint8_t* src = bytes + valStarts[vi];
+        for (int h = 0; h < headCount; ++h) {
+            float* hBuf = projBuf.data() + h * maxSteps * kProjDim;
+            for (int s = 0; s < steps; ++s) {
+                projectQuantizedFrameFused(src + s * kChannels, heads[h].pwFused, heads[h].pbFused, hBuf + s * kProjDim);
+            }
+        }
+        int numWins = steps - kSteps + 1;
+        float prev = 0.0f;
+        float best = 0.0f;
+        for (int wi = 0; wi < numWins; ++wi) {
+            float sum = 0.0f;
+            float maxSc = -1.0f;
+            for (int h = 0; h < headCount; ++h) {
+                const float* hBuf = projBuf.data() + h * maxSteps * kProjDim + wi * kProjDim;
+                float sc = scoreProjected(hBuf, heads[h].w1, heads[h].b1, heads[h].w2, heads[h].b2);
+                sum += sc;
+                if (sc > maxSc) maxSc = sc;
+            }
+            float raw = (headCount >= 3) ? ((sum - maxSc) / static_cast<float>(headCount - 1)) : (sum / static_cast<float>(headCount));
             if (numWins == 1) {
                 best = raw;
                 break;
