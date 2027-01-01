@@ -1755,9 +1755,16 @@ internal object WakeTrainer {
         genericScores.sort()
         val genericMax = if (genericScores.isNotEmpty()) genericScores.last() else 0f
         val genericP95 = if (genericScores.size >= 3) {
-            genericScores[genericScores.size - 3]
+            val p95Idx = ((genericScores.size - 1) * 0.95f).roundToInt().coerceIn(0, genericScores.lastIndex)
+            genericScores[p95Idx]
         } else {
             genericMax
+        }
+
+        val similarMax = if (decodedSimilar.isNotEmpty()) {
+            decodedSimilar.maxOf { scoreClipPairwise(it, fullNorm.mean, fullNorm.scale, ensembleHeads) }
+        } else {
+            null
         }
 
         val q20Idx = ((allOutHits.size - 1) * 0.20f).coerceAtLeast(0f)
@@ -1773,6 +1780,7 @@ internal object WakeTrainer {
         val negFloor = maxOf(
             ceil(householdMax * 100f).toInt() + 5,
             ceil((talkMax ?: 0f) * 100f).toInt() + 5,
+            ceil((similarMax ?: 0f) * 100f).toInt() + 5,
             ceil(genericP95 * 100f).toInt() + 8,
         )
         val target = if (familyCutoff >= negFloor) min(familyCutoff, 85) else negFloor
@@ -1783,12 +1791,6 @@ internal object WakeTrainer {
             negFloor > familyCutoff + 5 || genericMax > 0.88f || (talkMax ?: 0f) > 0.82f ->
                 QualityWarning.HIGH_FALSE_TRIGGER_RISK
             else -> null
-        }
-
-        val similarMax = if (decodedSimilar.isNotEmpty()) {
-            decodedSimilar.maxOf { scoreClipPairwise(it, fullNorm.mean, fullNorm.scale, ensembleHeads) }
-        } else {
-            null
         }
 
         val elapsedMs = System.nanoTime() / 1_000_000L - startMs
