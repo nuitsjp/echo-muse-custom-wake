@@ -224,6 +224,16 @@ data class WakeProfile(
         )
     }
 
+    fun withThreshold(cutoff: Int): WakeProfile {
+        val clamped = cutoff.coerceIn(5, 99)
+        val lv = WakeSensitivity.levelForThreshold(recommendedThreshold, clamped)
+        return copy(
+            threshold = clamped,
+            sensitivityLevel = lv,
+            model = model?.withThreshold(clamped),
+        )
+    }
+
     fun addSpeaker(alias: String = ""): WakeProfile = copy(
         nextMember = nextMember + 1,
         speakers = speakers + Speaker(nextMember, alias.checkedWakeLabel()),
@@ -367,13 +377,14 @@ data class WakeLibrary(
         candidate: TrainedCandidate,
         cutoff: Int,
         sensitivityLevel: Int = WakeSensitivity.levelForThreshold(candidate.evaluation.recommendedThreshold, cutoff),
+        select: Boolean = true,
     ): WakeLibrary {
         require(cutoff in 5..99)
         val checkedName = candidate.name.checkedWakeLabel()
         require(checkedName.isNotBlank())
         val rec = candidate.evaluation.recommendedThreshold.coerceIn(5, 99)
         val lv = sensitivityLevel.coerceIn(WakeSensitivity.MIN_LEVEL, WakeSensitivity.MAX_LEVEL)
-        return update(candidate.modelNumber) { profile ->
+        val updated = update(candidate.modelNumber) { profile ->
             profile.copy(
                 name = checkedName,
                 speakers = profile.speakers.map { speaker ->
@@ -385,7 +396,8 @@ data class WakeLibrary(
                 recommendedThreshold = rec,
                 sensitivityLevel = lv,
             )
-        }.select(candidate.modelNumber)
+        }
+        return if (select) updated.select(candidate.modelNumber) else updated
     }
 
     internal fun toJson(): JSONObject = JSONObject()

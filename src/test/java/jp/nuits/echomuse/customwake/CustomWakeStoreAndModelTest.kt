@@ -329,6 +329,42 @@ class CustomWakeStoreAndModelTest {
 
         engine.setSensitivityLevel(created.number, 4)
         assertEquals(WakeSensitivity.thresholdForLevel(80, 4), engine.store.library.profile(created.number).threshold)
+        assertEquals(
+            WakeSensitivity.thresholdForLevel(80, 4),
+            engine.store.library.profile(created.number).model?.threshold,
+        )
+
+        // withThreshold updates profile.threshold, sensitivityLevel, and model.threshold together
+        engine.updateLibrary { lib -> lib.update(created.number) { it.withThreshold(76) } }
+        val tuned = engine.store.library.profile(created.number)
+        assertEquals(76, tuned.threshold)
+        assertEquals(76, tuned.model?.threshold)
+        assertEquals(WakeSensitivity.levelForThreshold(80, 76), tuned.sensitivityLevel)
+
+        // applyTrainedCandidate with select = false keeps current standard (null) selection
+        engine.selectProfile(null)
+        val candidate = TrainedCandidate(
+            modelNumber = created.number,
+            name = tuned.name,
+            aliases = emptyMap(),
+            model = trainedModel,
+            evaluation = TrainingEvaluation(
+                speakerHits = mapOf(1 to 0.95f),
+                minSpeakerHit = 0.95f,
+                householdMax = 0.1f,
+                talkMax = 0.1f,
+                similarMax = null,
+                genericMax = 0.2f,
+                recommendedThreshold = 82,
+            ),
+        )
+        engine.applyTrainedCandidate(candidate, cutoff = 82, select = false)
+        assertNull(engine.store.library.activeNumber)
+        assertEquals(82, engine.store.library.profile(created.number).threshold)
+        assertEquals(82, engine.store.library.profile(created.number).model?.threshold)
+        engine.applyTrainedCandidate(candidate, cutoff = 81, select = true)
+        assertEquals(created.number, engine.store.library.activeNumber)
+        assertEquals(81, engine.store.library.profile(created.number).model?.threshold)
 
         engine.startLiveTest(trainedModel, 75)
         assertTrue(engine.isLiveTestActive)

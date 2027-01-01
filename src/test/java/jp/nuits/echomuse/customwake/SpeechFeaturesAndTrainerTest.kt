@@ -421,6 +421,28 @@ class SpeechFeaturesAndTrainerTest {
             }
             assertEquals(null, engine.liveTestHit.value)
             engine.stopLiveTest()
+
+            // 4. Clearing standby model after live test / capture closes extractor & VAD even when currentModel was already null
+            session.selectModel(null, 80)
+            assertEquals(null, session.currentExtractorForTest())
+            assertEquals(null, session.currentVadGateForTest())
+
+            // Re-open extractor/VAD on live test without ever setting a standby model, then release on idle
+            engine.startLiveTest(alwaysHighModel, 98)
+            session.feedPcm(
+                nativePcm = typing24kBytes.copyOfRange(0, 1920 * 10),
+                nativeSampleRate = 24_000,
+                pcm24k = typing24kBytes.copyOfRange(0, 1920 * 10),
+                nowElapsedMs = 10_000L,
+            )
+            assertTrue(session.currentExtractorForTest() != null)
+            // While live test is active, selectModel(null) must not tear down the active session
+            session.selectModel(null, 80)
+            assertTrue(session.currentExtractorForTest() != null)
+            engine.stopLiveTest()
+            session.selectModel(null, 80)
+            assertEquals(null, session.currentExtractorForTest())
+            assertEquals(null, session.currentVadGateForTest())
         } finally {
             session.close()
             engine.close()

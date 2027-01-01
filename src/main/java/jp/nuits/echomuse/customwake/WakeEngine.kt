@@ -132,9 +132,10 @@ class CustomWakeAudioSession internal constructor(
             scorer = model?.let(::EnsembleScorer)
             if (model != null) {
                 ensureExtractor().reset()
-            } else if (!engine.isSessionActive) {
-                closeExtractor()
             }
+        }
+        if (model == null && !engine.isSessionActive) {
+            closeExtractor()
         }
     }
 
@@ -413,7 +414,6 @@ class WakeEngine(
 
     fun cancelActiveCapture(cause: Throwable? = null) {
         recordingRef.getAndSet(null)?.cancel(cause)
-        closeAugmentExtractorSync()
     }
 
     fun clearActiveSessionState() {
@@ -435,8 +435,8 @@ class WakeEngine(
         }
     }
 
-    suspend fun releaseAugmentResources() {
-        closeAugmentExtractorSync()
+    suspend fun releaseAugmentResources(dispatcher: CoroutineDispatcher = Dispatchers.IO) {
+        withContext(dispatcher) { closeAugmentExtractorSync() }
     }
 
     suspend fun recordUtterance(
@@ -607,7 +607,8 @@ class WakeEngine(
         candidate: TrainedCandidate,
         cutoff: Int,
         sensitivityLevel: Int = WakeSensitivity.levelForThreshold(candidate.evaluation.recommendedThreshold, cutoff),
-    ): WakeLibrary = updateLibrary { it.applyCandidate(candidate, cutoff, sensitivityLevel) }
+        select: Boolean = true,
+    ): WakeLibrary = updateLibrary { it.applyCandidate(candidate, cutoff, sensitivityLevel, select = select) }
 
     fun selectProfile(modelNumber: Int?): WakeLibrary = updateLibrary { it.select(modelNumber) }
 
