@@ -201,13 +201,13 @@ class CustomWakeAudioSession internal constructor(
     }
 
     fun feedPcm(
-        nativePcm: ByteArray,
-        nativeSampleRate: Int,
-        pcm24k: ByteArray,
+        pcmLe: ByteArray,
+        sampleRateHz: Int,
         captureStartElapsedMs: Long = 0L,
         captureEndElapsedMs: Long? = null,
         nowElapsedMs: Long = elapsedRealtimeSafe(),
     ): WakeDetectionResult {
+        validateWakePcmInput(pcmLe, sampleRateHz)
         val capture = engine.activeCapture()
         if (capture != null) {
             if (currentCapture !== capture) {
@@ -218,9 +218,8 @@ class CustomWakeAudioSession internal constructor(
             pendingCaptureReady = capture.startedAtElapsedMs == 0L ||
                 (captureEndElapsedMs != null && captureStartElapsedMs >= capture.startedAtElapsedMs + ENROLL_SETTLE_MS)
             ensureExtractor().feedPcmBorrowing(
-                nativePcm = nativePcm,
-                nativeSampleRate = nativeSampleRate,
-                pcm24k = pcm24k,
+                pcmLe = pcmLe,
+                sampleRateHz = sampleRateHz,
                 allowSilenceSkip = false,
                 consumer = captureConsumer,
             )
@@ -248,9 +247,8 @@ class CustomWakeAudioSession internal constructor(
             pendingSuppressDetection = inLiveDebounce
             pendingDetected = false
             ensureExtractor().feedPcmBorrowing(
-                nativePcm = nativePcm,
-                nativeSampleRate = nativeSampleRate,
-                pcm24k = pcm24k,
+                pcmLe = pcmLe,
+                sampleRateHz = sampleRateHz,
                 allowSilenceSkip = false,
                 consumer = scoreConsumer,
             )
@@ -282,9 +280,8 @@ class CustomWakeAudioSession internal constructor(
         pendingSuppressDetection = false
         pendingDetected = false
         ensureExtractor().feedPcmBorrowing(
-            nativePcm = nativePcm,
-            nativeSampleRate = nativeSampleRate,
-            pcm24k = pcm24k,
+            pcmLe = pcmLe,
+            sampleRateHz = sampleRateHz,
             allowSilenceSkip = true,
             consumer = scoreConsumer,
         )

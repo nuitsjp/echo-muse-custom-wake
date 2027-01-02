@@ -96,10 +96,94 @@ internal class Downsample24k {
     }
 }
 
+/** Continuously filters 48 kHz PCM (7.5 kHz 65-tap Hann-windowed sinc FIR, decimate by 3) into 1,280-sample 16 kHz blocks. */
+internal class Downsample48k {
+    private val history = FloatArray(HISTORY * 2)
+    private var writeIndex = 0
+    private var phase = 0
+    private val block = FloatArray(PCM_BLOCK_16K)
+    private var count = 0
+
+    fun reset() {
+        history.fill(0f)
+        writeIndex = 0
+        phase = 0
+        count = 0
+    }
+
+    private fun pushSample(sample: Float, onBlock: (FloatArray) -> Unit) {
+        val slot = writeIndex
+        history[slot] = sample
+        history[slot + HISTORY] = sample
+        writeIndex = (slot + 1) and HISTORY_MASK
+        if (phase == 0) {
+            val start = (slot + HISTORY - (TAPS_COUNT - 1)) and HISTORY_MASK
+            val taps = KERNEL
+            val hist = history
+            var acc = 0f
+            for (i in 0 until TAPS_COUNT) {
+                acc += taps[i] * hist[start + i]
+            }
+            block[count++] = acc.roundToInt().coerceIn(-32768, 32767).toFloat()
+            if (count == block.size) {
+                count = 0
+                onBlock(block)
+            }
+        }
+        if (++phase == 3) phase = 0
+    }
+
+    fun feed(samples: ShortArray, frames: Int, onBlock: (FloatArray) -> Unit) {
+        require(frames in 0..samples.size) { "Invalid PCM sample count" }
+        for (i in 0 until frames) {
+            pushSample(samples[i].toFloat(), onBlock)
+        }
+    }
+
+    fun feedLittleEndianBytes(bytes: ByteArray, byteCount: Int, onBlock: (FloatArray) -> Unit) {
+        var b = 0
+        val limit = byteCount - 1
+        while (b < limit) {
+            val lo = bytes[b].toInt() and 0xFF
+            val hi = bytes[b + 1].toInt()
+            val sample = ((hi shl 8) or lo).toShort().toFloat()
+            b += 2
+            pushSample(sample, onBlock)
+        }
+    }
+
+    companion object {
+        private const val TAPS_COUNT = 65
+        private const val HISTORY = 128
+        private const val HISTORY_MASK = HISTORY - 1
+
+        private val KERNEL: FloatArray = run {
+            val cutoff = 0.3125 // 7.5 kHz / 24 kHz Nyquist
+            val mid = (TAPS_COUNT - 1) / 2.0
+            val taps = DoubleArray(TAPS_COUNT) { i ->
+                val t = i - mid
+                val sinc = if (t == 0.0) cutoff else sin(PI * cutoff * t) / (PI * t)
+                val win = 0.5 - 0.5 * cos(2.0 * PI * i / (TAPS_COUNT - 1))
+                sinc * win
+            }
+            val sum = taps.sum()
+            FloatArray(TAPS_COUNT) { (taps[it] / sum).toFloat() }
+        }
+    }
+}
+
+internal fun validateWakePcmInput(pcmLe: ByteArray, sampleRateHz: Int) {
+    require(pcmLe.size % 2 == 0) { "Expected whole PCM16LE samples" }
+    require(sampleRateHz == 16_000 || sampleRateHz == 24_000 || sampleRateHz == 48_000) {
+        "Unsupported sample rate: $sampleRateHz Hz (expected 16000, 24000, or 48000)"
+    }
+}
+
 /** 80 ms openWakeWord mel + 96-dim speech embedding extractor shared by standby, testing, and enrollment. */
 internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
     private val env = OrtEnvironment.getEnvironment()
     private val resampler = Downsample24k()
+    private val resampler48k = Downsample48k()
     private val directBlock = FloatArray(PCM_BLOCK_16K)
     private var directCount = 0
     private var pcmShorts = ShortArray(2048)
@@ -203,6 +287,7 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
 
     fun reset() {
         resampler.reset()
+        resampler48k.reset()
         directCount = 0
         pcm.fill(0f)
         melHistory.fill(1f)
@@ -459,56 +544,70 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
         }
     }
 
+    fun feed48k(samples: ShortArray, frames: Int = samples.size, emit: (FloatArray, Float) -> Unit) {
+        feed48kWithBlock(samples, frames) { features, energy, _ -> emit(features, energy) }
+    }
+
+    internal fun feed48kWithBlock(
+        samples: ShortArray,
+        frames: Int,
+        emit: (FloatArray, Float, FloatArray) -> Unit,
+    ) {
+        resampler48k.feed(samples, frames) { block -> processBlockAllocating(block, emit) }
+    }
+
     fun feedPcm(
-        nativePcm: ByteArray,
-        nativeSampleRate: Int,
-        pcm24k: ByteArray,
+        pcmLe: ByteArray,
+        sampleRateHz: Int,
         emit: (FloatArray, Float) -> Unit,
     ) {
-        feedPcmWithBlock(nativePcm, nativeSampleRate, pcm24k) { features, energy, _ -> emit(features, energy) }
+        feedPcmWithBlock(pcmLe, sampleRateHz) { features, energy, _ -> emit(features, energy) }
     }
 
     internal fun feedPcmWithBlock(
-        nativePcm: ByteArray,
-        nativeSampleRate: Int,
-        pcm24k: ByteArray,
+        pcmLe: ByteArray,
+        sampleRateHz: Int,
         emit: (FloatArray, Float, FloatArray) -> Unit,
     ) {
-        val bytes = if (nativeSampleRate == 16_000) nativePcm else pcm24k
-        val samples = bytes.size / 2
+        validateWakePcmInput(pcmLe, sampleRateHz)
+        val samples = pcmLe.size / 2
         if (pcmShorts.size < samples) pcmShorts = ShortArray(samples)
-        ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(pcmShorts, 0, samples)
-        if (nativeSampleRate == 16_000) {
-            feed16kWithBlock(pcmShorts, samples, emit)
-        } else {
-            feedWithBlock(pcmShorts, samples, emit)
+        ByteBuffer.wrap(pcmLe).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(pcmShorts, 0, samples)
+        when (sampleRateHz) {
+            16_000 -> feed16kWithBlock(pcmShorts, samples, emit)
+            24_000 -> feedWithBlock(pcmShorts, samples, emit)
+            else -> feed48kWithBlock(pcmShorts, samples, emit)
         }
     }
 
     /** Zero-allocation PCM feed path for continuous standby, live test, and enrollment capture. */
     internal fun feedPcmBorrowing(
-        nativePcm: ByteArray,
-        nativeSampleRate: Int,
-        pcm24k: ByteArray,
+        pcmLe: ByteArray,
+        sampleRateHz: Int,
         allowSilenceSkip: Boolean = true,
         consumer: BlockFeatureConsumer,
     ) {
-        if (nativeSampleRate == 16_000) {
-            var b = 0
-            val limit = nativePcm.size - 1
-            while (b < limit) {
-                val lo = nativePcm[b].toInt() and 0xFF
-                val hi = nativePcm[b + 1].toInt()
-                val sample = ((hi shl 8) or lo).toShort()
-                b += 2
-                directBlock[directCount++] = sample.toFloat()
-                if (directCount == directBlock.size) {
-                    directCount = 0
-                    processBlockBorrowing(directBlock, allowSilenceSkip, consumer)
+        validateWakePcmInput(pcmLe, sampleRateHz)
+        when (sampleRateHz) {
+            16_000 -> {
+                var b = 0
+                val limit = pcmLe.size - 1
+                while (b < limit) {
+                    val lo = pcmLe[b].toInt() and 0xFF
+                    val hi = pcmLe[b + 1].toInt()
+                    val sample = ((hi shl 8) or lo).toShort()
+                    b += 2
+                    directBlock[directCount++] = sample.toFloat()
+                    if (directCount == directBlock.size) {
+                        directCount = 0
+                        processBlockBorrowing(directBlock, allowSilenceSkip, consumer)
+                    }
                 }
             }
-        } else {
-            resampler.feedLittleEndianBytes(pcm24k, pcm24k.size) { block ->
+            24_000 -> resampler.feedLittleEndianBytes(pcmLe, pcmLe.size) { block ->
+                processBlockBorrowing(block, allowSilenceSkip, consumer)
+            }
+            else -> resampler48k.feedLittleEndianBytes(pcmLe, pcmLe.size) { block ->
                 processBlockBorrowing(block, allowSilenceSkip, consumer)
             }
         }
