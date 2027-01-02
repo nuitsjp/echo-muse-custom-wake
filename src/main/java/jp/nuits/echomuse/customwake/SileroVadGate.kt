@@ -47,7 +47,9 @@ internal class SileroVadGate(load: (String) -> ByteArray) : Closeable {
 
     private val chunkWork = FloatArray(VAD_INPUT_SAMPLES)
     private val zeroState = FloatArray(VAD_STATE_FLOATS)
-    private val nextState = FloatArray(VAD_STATE_FLOATS)
+    private var runStrong = 0
+    private var runSoft = 0
+    private var runMaxProb = 0f
 
     internal var evaluationCount: Long = 0L
         private set
@@ -105,10 +107,9 @@ internal class SileroVadGate(load: (String) -> ByteArray) : Closeable {
             val outBuf = (result[0] as OnnxTensor).floatBuffer
             prob = outBuf.get(outBuf.position())
             val stOut = (result[1] as OnnxTensor).floatBuffer
-            stOut.duplicate().get(nextState)
+            stateBuffer.rewind()
+            stateBuffer.put(stOut)
         }
-        stateBuffer.rewind()
-        stateBuffer.put(nextState)
         // Carry the last 64 samples of this 512-sample chunk into the STFT context prefix
         chunkWork.copyInto(
             destination = chunkWork,
@@ -117,6 +118,44 @@ internal class SileroVadGate(load: (String) -> ByteArray) : Closeable {
             endIndex = VAD_INPUT_SAMPLES,
         )
         return prob
+    }
+
+    private fun runRingRange(
+        ring: ShortArray,
+        capacity: Int,
+        baseIdx: Int,
+        fromChunk: Int,
+        toChunkExclusive: Int,
+    ): Boolean {
+        if (fromChunk >= toChunkExclusive) return false
+        resetStreamState()
+        val work = chunkWork
+        var readIdx = baseIdx + fromChunk * VAD_CHUNK_SAMPLES
+        while (readIdx >= capacity) readIdx -= capacity
+        for (c in fromChunk until toChunkExclusive) {
+            val firstLen = minOf(VAD_CHUNK_SAMPLES, capacity - readIdx)
+            for (i in 0 until firstLen) {
+                work[VAD_CONTEXT_SAMPLES + i] = ring[readIdx + i] * INV_PCM16_SCALE
+            }
+            readIdx += firstLen
+            if (readIdx == capacity) readIdx = 0
+            if (firstLen < VAD_CHUNK_SAMPLES) {
+                var dst = VAD_CONTEXT_SAMPLES + firstLen
+                val rem = VAD_CHUNK_SAMPLES - firstLen
+                for (i in 0 until rem) {
+                    work[dst++] = ring[i] * INV_PCM16_SCALE
+                }
+                readIdx = rem
+            }
+            val p = stepChunkLoadedInWork()
+            if (p > runMaxProb) runMaxProb = p
+            if (p >= STRONG_SPEECH_THRESHOLD) runStrong++
+            if (p >= SOFT_SPEECH_THRESHOLD) runSoft++
+            if (isSpeechSatisfied(runStrong, runSoft, runMaxProb)) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun isSpeechSatisfied(strong: Int, soft: Int, maxProb: Float): Boolean =
@@ -156,10 +195,20 @@ internal class SileroVadGate(load: (String) -> ByteArray) : Closeable {
         var scanIdx = baseIdx
         for (c in 0 until numChunks) {
             var energy = 0f
-            for (i in 0 until VAD_CHUNK_SAMPLES) {
-                val s = ring[scanIdx].toFloat()
+            val firstLen = minOf(VAD_CHUNK_SAMPLES, capacity - scanIdx)
+            for (i in 0 until firstLen) {
+                val s = ring[scanIdx + i].toFloat()
                 energy += s * s
-                if (++scanIdx == capacity) scanIdx = 0
+            }
+            scanIdx += firstLen
+            if (scanIdx == capacity) scanIdx = 0
+            if (firstLen < VAD_CHUNK_SAMPLES) {
+                val rem = VAD_CHUNK_SAMPLES - firstLen
+                for (i in 0 until rem) {
+                    val s = ring[i].toFloat()
+                    energy += s * s
+                }
+                scanIdx = rem
             }
             if (energy > peakEnergy) {
                 peakEnergy = energy
@@ -169,35 +218,18 @@ internal class SileroVadGate(load: (String) -> ByteArray) : Closeable {
 
         val guidedStart = (peakChunk - GUIDED_PRE_ROLL_CHUNKS).coerceAtLeast(0)
 
-        var strong = 0
-        var soft = 0
-        var maxProb = 0f
+        runStrong = 0
+        runSoft = 0
+        runMaxProb = 0f
 
-        fun runRange(fromChunk: Int, toChunkExclusive: Int): Boolean {
-            if (fromChunk >= toChunkExclusive) return false
-            resetStreamState()
-            var readIdx = baseIdx + fromChunk * VAD_CHUNK_SAMPLES
-            while (readIdx >= capacity) readIdx -= capacity
-            for (c in fromChunk until toChunkExclusive) {
-                for (i in 0 until VAD_CHUNK_SAMPLES) {
-                    chunkWork[VAD_CONTEXT_SAMPLES + i] = ring[readIdx] * INV_PCM16_SCALE
-                    if (++readIdx == capacity) readIdx = 0
-                }
-                val p = stepChunkLoadedInWork()
-                if (p > maxProb) maxProb = p
-                if (p >= STRONG_SPEECH_THRESHOLD) strong++
-                if (p >= SOFT_SPEECH_THRESHOLD) soft++
-                if (isSpeechSatisfied(strong, soft, maxProb)) {
-                    return true
-                }
-            }
-            return false
-        }
-
-        var isSpeech = runRange(guidedStart, numChunks)
+        var isSpeech = runRingRange(ring, capacity, baseIdx, guidedStart, numChunks)
         if (!isSpeech && guidedStart > 0) {
-            isSpeech = runRange(0, guidedStart)
+            isSpeech = runRingRange(ring, capacity, baseIdx, 0, guidedStart)
         }
+
+        val strong = runStrong
+        val soft = runSoft
+        val maxProb = runMaxProb
 
         val cooldownBlocks = if (isSpeech) {
             0

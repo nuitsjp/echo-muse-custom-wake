@@ -71,30 +71,69 @@ internal class BottleneckHead(
 
     /** Projects one normalized 96-dim feature frame into [PROJ_DIM] channels with ReLU. */
     fun projectNormalizedFrame(normFrame: FloatArray, frameOffset: Int, dest: FloatArray, destOffset: Int) {
-        for (k in 0 until PROJ_DIM) dest[destOffset + k] = pb[k]
+        val pw = this.pw
+        val pb = this.pb
+        var p0 = pb[0]; var p1 = pb[1]; var p2 = pb[2]; var p3 = pb[3]
+        var p4 = pb[4]; var p5 = pb[5]; var p6 = pb[6]; var p7 = pb[7]
+        var p8 = pb[8]; var p9 = pb[9]; var p10 = pb[10]; var p11 = pb[11]
+        var p12 = pb[12]; var p13 = pb[13]; var p14 = pb[14]; var p15 = pb[15]
+        var base = 0
         for (c in 0 until WAKE_CHANNELS) {
             val x = normFrame[frameOffset + c]
-            val base = c * PROJ_DIM
-            for (k in 0 until PROJ_DIM) dest[destOffset + k] += x * pw[base + k]
+            p0 += x * pw[base]; p1 += x * pw[base + 1]; p2 += x * pw[base + 2]; p3 += x * pw[base + 3]
+            p4 += x * pw[base + 4]; p5 += x * pw[base + 5]; p6 += x * pw[base + 6]; p7 += x * pw[base + 7]
+            p8 += x * pw[base + 8]; p9 += x * pw[base + 9]; p10 += x * pw[base + 10]; p11 += x * pw[base + 11]
+            p12 += x * pw[base + 12]; p13 += x * pw[base + 13]; p14 += x * pw[base + 14]; p15 += x * pw[base + 15]
+            base += PROJ_DIM
         }
-        for (k in 0 until PROJ_DIM) {
-            if (dest[destOffset + k] < 0f) dest[destOffset + k] = 0f
-        }
+        dest[destOffset] = if (p0 > 0f) p0 else 0f
+        dest[destOffset + 1] = if (p1 > 0f) p1 else 0f
+        dest[destOffset + 2] = if (p2 > 0f) p2 else 0f
+        dest[destOffset + 3] = if (p3 > 0f) p3 else 0f
+        dest[destOffset + 4] = if (p4 > 0f) p4 else 0f
+        dest[destOffset + 5] = if (p5 > 0f) p5 else 0f
+        dest[destOffset + 6] = if (p6 > 0f) p6 else 0f
+        dest[destOffset + 7] = if (p7 > 0f) p7 else 0f
+        dest[destOffset + 8] = if (p8 > 0f) p8 else 0f
+        dest[destOffset + 9] = if (p9 > 0f) p9 else 0f
+        dest[destOffset + 10] = if (p10 > 0f) p10 else 0f
+        dest[destOffset + 11] = if (p11 > 0f) p11 else 0f
+        dest[destOffset + 12] = if (p12 > 0f) p12 else 0f
+        dest[destOffset + 13] = if (p13 > 0f) p13 else 0f
+        dest[destOffset + 14] = if (p14 > 0f) p14 else 0f
+        dest[destOffset + 15] = if (p15 > 0f) p15 else 0f
     }
 
     /** Zero-allocation scorer using a caller-owned [hiddenScratch] (`HIDDEN_DIM`) buffer. */
     fun scoreProjectedAt(projected: FloatArray, startOffset: Int, hiddenScratch: FloatArray): Float {
-        b1.copyInto(hiddenScratch)
-        for (i in 0 until PROJ_INPUTS) {
-            val x = projected[startOffset + i]
-            if (x == 0f) continue
-            val base = i * HIDDEN_DIM
-            for (j in 0 until HIDDEN_DIM) hiddenScratch[j] += x * w1[base + j]
-        }
+        val w1 = this.w1
+        val b1 = this.b1
+        val w2 = this.w2
         var output = b2
-        for (j in 0 until HIDDEN_DIM) {
-            val h = hiddenScratch[j]
-            if (h > 0f) output += h * w2[j]
+        var jOff = 0
+        while (jOff < HIDDEN_DIM) {
+            var h0 = b1[jOff]; var h1 = b1[jOff + 1]; var h2 = b1[jOff + 2]; var h3 = b1[jOff + 3]
+            var h4 = b1[jOff + 4]; var h5 = b1[jOff + 5]; var h6 = b1[jOff + 6]; var h7 = b1[jOff + 7]
+            var base = jOff
+            for (i in 0 until PROJ_INPUTS) {
+                val x = projected[startOffset + i]
+                if (x != 0f) {
+                    h0 += x * w1[base]; h1 += x * w1[base + 1]
+                    h2 += x * w1[base + 2]; h3 += x * w1[base + 3]
+                    h4 += x * w1[base + 4]; h5 += x * w1[base + 5]
+                    h6 += x * w1[base + 6]; h7 += x * w1[base + 7]
+                }
+                base += HIDDEN_DIM
+            }
+            if (h0 > 0f) output += h0 * w2[jOff]
+            if (h1 > 0f) output += h1 * w2[jOff + 1]
+            if (h2 > 0f) output += h2 * w2[jOff + 2]
+            if (h3 > 0f) output += h3 * w2[jOff + 3]
+            if (h4 > 0f) output += h4 * w2[jOff + 4]
+            if (h5 > 0f) output += h5 * w2[jOff + 5]
+            if (h6 > 0f) output += h6 * w2[jOff + 6]
+            if (h7 > 0f) output += h7 * w2[jOff + 7]
+            jOff += 8
         }
         return 1f / (1f + exp(-output))
     }
@@ -173,43 +212,91 @@ internal class SuffixPrototypeGate(
         )
     }
 
+    private val stepNormScratch = FloatArray(WAKE_STEPS)
+    private val protoArray: Array<FloatArray> = prototypes.toTypedArray()
+
     fun projectFrameOrthogonal(normFrame: FloatArray, srcOffset: Int, dest: FloatArray, destOffset: Int) {
-        var dotB = 0.0
-        for (c in 0 until WAKE_CHANNELS) {
-            dotB += normFrame[srcOffset + c].toDouble() * bgUnit[c].toDouble()
+        val bg = bgUnit
+        var dotB = 0f
+        var c = 0
+        while (c < WAKE_CHANNELS) {
+            dotB += normFrame[srcOffset + c] * bg[c] +
+                normFrame[srcOffset + c + 1] * bg[c + 1] +
+                normFrame[srcOffset + c + 2] * bg[c + 2] +
+                normFrame[srcOffset + c + 3] * bg[c + 3]
+            c += 4
         }
-        val proj = dotB.toFloat()
-        for (c in 0 until WAKE_CHANNELS) {
-            dest[destOffset + c] = normFrame[srcOffset + c] - proj * bgUnit[c]
+        for (i in 0 until WAKE_CHANNELS) {
+            dest[destOffset + i] = normFrame[srcOffset + i] - dotB * bg[i]
         }
     }
 
-    fun maxSimilarityOrth(orthWindow: FloatArray): Float {
-        var best = -1f
-        for (u in minSearchStart..maxSearchStart) {
-            var normSq = regSq.toDouble()
-            val winBase = u * WAKE_CHANNELS
-            for (i in 0 until vecLen) {
-                val d = orthWindow[winBase + i].toDouble()
-                normSq += d * d
+    fun maxSimilarityOrthAt(orthWindow: FloatArray, baseOffset: Int): Float {
+        val firstStep = minSearchStart
+        val lastStep = maxSearchStart + protoLen - 1
+        val stepNorm = stepNormScratch
+        for (s in firstStep..lastStep) {
+            val off = baseOffset + s * WAKE_CHANNELS
+            var sq = 0f
+            var c = 0
+            while (c < WAKE_CHANNELS) {
+                val v0 = orthWindow[off + c]
+                val v1 = orthWindow[off + c + 1]
+                val v2 = orthWindow[off + c + 2]
+                val v3 = orthWindow[off + c + 3]
+                sq += v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3
+                c += 4
             }
-            val invDenom = 1.0 / sqrt(normSq.coerceAtLeast(1e-8))
-            for (p in prototypes) {
-                var dot = 0.0
-                for (i in 0 until vecLen) {
-                    dot += orthWindow[winBase + i].toDouble() * p[i].toDouble()
+            stepNorm[s] = sq
+        }
+        var best = -1f
+        val protos = protoArray
+        val pCount = protos.size
+        val len = vecLen
+        for (u in minSearchStart..maxSearchStart) {
+            var normSq = regSq
+            for (k in 0 until protoLen) normSq += stepNorm[u + k]
+            val invDenom = (1.0 / sqrt(normSq.toDouble().coerceAtLeast(1e-8))).toFloat()
+            val winBase = baseOffset + u * WAKE_CHANNELS
+            var pi = 0
+            while (pi + 4 <= pCount) {
+                val p0 = protos[pi]
+                val p1 = protos[pi + 1]
+                val p2 = protos[pi + 2]
+                val p3 = protos[pi + 3]
+                var d0 = 0f; var d1 = 0f; var d2 = 0f; var d3 = 0f
+                for (i in 0 until len) {
+                    val x = orthWindow[winBase + i]
+                    d0 += x * p0[i]
+                    d1 += x * p1[i]
+                    d2 += x * p2[i]
+                    d3 += x * p3[i]
                 }
-                val sim = (dot * invDenom).toFloat()
-                if (sim > best) best = sim
+                val s0 = d0 * invDenom; if (s0 > best) best = s0
+                val s1 = d1 * invDenom; if (s1 > best) best = s1
+                val s2 = d2 * invDenom; if (s2 > best) best = s2
+                val s3 = d3 * invDenom; if (s3 > best) best = s3
+                pi += 4
+            }
+            while (pi < pCount) {
+                val p0 = protos[pi++]
+                var d0 = 0f
+                for (i in 0 until len) d0 += orthWindow[winBase + i] * p0[i]
+                val s0 = d0 * invDenom
+                if (s0 > best) best = s0
             }
         }
         return best
     }
 
-    fun multiplierForOrth(orthWindow: FloatArray): Float {
-        val sim = maxSimilarityOrth(orthWindow)
+    fun maxSimilarityOrth(orthWindow: FloatArray): Float = maxSimilarityOrthAt(orthWindow, 0)
+
+    fun multiplierForOrthAt(orthWindow: FloatArray, baseOffset: Int): Float {
+        val sim = maxSimilarityOrthAt(orthWindow, baseOffset)
         return ((sim - lowCos) / (highCos - lowCos)).coerceIn(0f, 1f)
     }
+
+    fun multiplierForOrth(orthWindow: FloatArray): Float = multiplierForOrthAt(orthWindow, 0)
 
     fun multiplierForNormalized(normFrames: FloatArray, startStepOffset: Int = 0): Float {
         val orthStep = FloatArray(WAKE_CHANNELS)
@@ -392,9 +479,11 @@ class CustomWakeModel internal constructor(
 /** Ring-buffered streaming scorer across single-head (v2) or ensemble (v3) models. */
 internal class EnsembleScorer(val model: CustomWakeModel) {
     private val normFrame = FloatArray(WAKE_CHANNELS)
-    private val projected = Array(model.heads.size) { FloatArray(PROJ_INPUTS) }
-    private val centeredWindow = if (model.suffixGate != null) FloatArray(WAKE_INPUTS) else null
+    // Mirrored 2x ring buffers provide a contiguous 16-step slice with zero per-frame copyInto shifts.
+    private val projected = Array(model.heads.size) { FloatArray(PROJ_INPUTS * 2) }
+    private val centeredWindow = if (model.suffixGate != null) FloatArray(WAKE_INPUTS * 2) else null
     private val hiddenScratch = FloatArray(HIDDEN_DIM)
+    private var writeStep = 0
     private var warmed = false
     private var previous = 0f
     var latestRaw = 0f
@@ -413,6 +502,7 @@ internal class EnsembleScorer(val model: CustomWakeModel) {
 
     fun resetAll() {
         warmed = false
+        writeStep = 0
         for (buf in projected) buf.fill(0f)
         centeredWindow?.fill(0f)
         resetWindow()
@@ -421,48 +511,62 @@ internal class EnsembleScorer(val model: CustomWakeModel) {
     fun append(vector: FloatArray): Float {
         val center = model.center
         val scale = model.scale
+        val nf = normFrame
         for (c in 0 until WAKE_CHANNELS) {
-            normFrame[c] = (vector[c] - center[c]) * scale[c]
+            nf[c] = (vector[c] - center[c]) * scale[c]
         }
         val gate = model.suffixGate
         val cWin = centeredWindow
         val heads = model.heads
+        val headCount = heads.size
+        val windowStartStep: Int
         if (!warmed) {
-            for (h in heads.indices) {
+            for (h in 0 until headCount) {
                 val buf = projected[h]
-                heads[h].projectNormalizedFrame(normFrame, 0, buf, 0)
-                for (s in 1 until WAKE_STEPS) {
+                heads[h].projectNormalizedFrame(nf, 0, buf, 0)
+                for (s in 1 until WAKE_STEPS * 2) {
                     buf.copyInto(buf, s * PROJ_DIM, 0, PROJ_DIM)
                 }
             }
             if (gate != null && cWin != null) {
-                gate.projectFrameOrthogonal(normFrame, 0, cWin, 0)
-                for (s in 1 until WAKE_STEPS) {
+                gate.projectFrameOrthogonal(nf, 0, cWin, 0)
+                for (s in 1 until WAKE_STEPS * 2) {
                     cWin.copyInto(cWin, s * WAKE_CHANNELS, 0, WAKE_CHANNELS)
                 }
             }
+            writeStep = 0
+            windowStartStep = 0
             warmed = true
         } else {
-            for (h in heads.indices) {
+            val slot = writeStep
+            val pOff1 = slot * PROJ_DIM
+            val pOff2 = pOff1 + PROJ_INPUTS
+            for (h in 0 until headCount) {
                 val buf = projected[h]
-                buf.copyInto(buf, 0, PROJ_DIM)
-                heads[h].projectNormalizedFrame(normFrame, 0, buf, PROJ_INPUTS - PROJ_DIM)
+                heads[h].projectNormalizedFrame(nf, 0, buf, pOff1)
+                buf.copyInto(buf, pOff2, pOff1, pOff1 + PROJ_DIM)
             }
             if (gate != null && cWin != null) {
-                cWin.copyInto(cWin, 0, WAKE_CHANNELS)
-                gate.projectFrameOrthogonal(normFrame, 0, cWin, WAKE_INPUTS - WAKE_CHANNELS)
+                val cOff1 = slot * WAKE_CHANNELS
+                val cOff2 = cOff1 + WAKE_INPUTS
+                gate.projectFrameOrthogonal(nf, 0, cWin, cOff1)
+                cWin.copyInto(cWin, cOff2, cOff1, cOff1 + WAKE_CHANNELS)
             }
+            val nextStep = (slot + 1) and (WAKE_STEPS - 1)
+            writeStep = nextStep
+            windowStartStep = nextStep
         }
+        val projStart = windowStartStep * PROJ_DIM
         var sum = 0f
         var maxScore = -1f
-        for (h in heads.indices) {
-            val s = heads[h].scoreProjected(projected[h], hiddenScratch)
+        for (h in 0 until headCount) {
+            val s = heads[h].scoreProjectedAt(projected[h], projStart, hiddenScratch)
             sum += s
             if (s > maxScore) maxScore = s
         }
-        val mlpRaw = CustomWakeModel.aggregateScores(sum, maxScore, heads.size)
+        val mlpRaw = CustomWakeModel.aggregateScores(sum, maxScore, headCount)
         val raw = if (gate != null && cWin != null && mlpRaw > 0.02f) {
-            mlpRaw * gate.multiplierForOrth(cWin)
+            mlpRaw * gate.multiplierForOrthAt(cWin, windowStartStep * WAKE_CHANNELS)
         } else {
             mlpRaw
         }

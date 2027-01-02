@@ -130,42 +130,65 @@ internal object WakeTrainer {
         return out
     }
 
-    private fun bestRelativeShift(
+    private fun computeStepNormSq(norm: FloatArray, steps: Int): FloatArray {
+        val out = FloatArray(steps)
+        for (s in 0 until steps) {
+            val base = s * WAKE_CHANNELS
+            var sq = 0f
+            var c = 0
+            while (c < WAKE_CHANNELS) {
+                val v0 = norm[base + c]
+                val v1 = norm[base + c + 1]
+                val v2 = norm[base + c + 2]
+                val v3 = norm[base + c + 3]
+                sq += v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3
+                c += 4
+            }
+            out[s] = sq
+        }
+        return out
+    }
+
+    private fun bestRelativeShiftFast(
         normA: FloatArray,
         normB: FloatArray,
+        normSqA: FloatArray,
+        normSqB: FloatArray,
         stepsA: Int,
         stepsB: Int,
         maxShift: Int = 5,
-    ): Pair<Int, Float> {
+    ): Long {
         var bestShift = 0
         var bestCos = -2f
         for (sh in -maxShift..maxShift) {
-            var dot = 0.0
-            var na = 0.0
-            var nb = 0.0
-            var overlap = 0
-            for (s in 0 until stepsA) {
+            val sStart = max(0, -sh)
+            val sEnd = min(stepsA, stepsB - sh)
+            if (sEnd - sStart < 8) continue
+            var dot = 0f
+            var na = 0f
+            var nb = 0f
+            for (s in sStart until sEnd) {
                 val sb = s + sh
-                if (sb < 0 || sb >= stepsB) continue
+                na += normSqA[s]
+                nb += normSqB[sb]
                 val oa = s * WAKE_CHANNELS
                 val ob = sb * WAKE_CHANNELS
-                for (c in 0 until WAKE_CHANNELS) {
-                    val va = normA[oa + c].toDouble()
-                    val vb = normB[ob + c].toDouble()
-                    dot += va * vb
-                    na += va * va
-                    nb += vb * vb
+                var c = 0
+                while (c < WAKE_CHANNELS) {
+                    dot += normA[oa + c] * normB[ob + c] +
+                        normA[oa + c + 1] * normB[ob + c + 1] +
+                        normA[oa + c + 2] * normB[ob + c + 2] +
+                        normA[oa + c + 3] * normB[ob + c + 3]
+                    c += 4
                 }
-                overlap++
             }
-            if (overlap < 8) continue
-            val cosSim = (dot / sqrt(na * nb).coerceAtLeast(1e-6)).toFloat()
+            val cosSim = (dot / sqrt((na.toDouble() * nb.toDouble()).coerceAtLeast(1e-12))).toFloat()
             if (cosSim > bestCos) {
                 bestCos = cosSim
                 bestShift = sh
             }
         }
-        return bestShift to bestCos
+        return (bestShift.toLong() shl 32) or (bestCos.toRawBits().toLong() and 0xFFFFFFFFL)
     }
 
     private class AlignedData(
@@ -179,31 +202,43 @@ internal object WakeTrainer {
         speakerNormClips: List<List<FloatArray>>,
         bgFrame: FloatArray,
     ): AlignedData {
-        data class Item(val speakerIdx: Int, val norm: FloatArray, val steps: Int)
+        class Item(val speakerIdx: Int, val norm: FloatArray, val steps: Int, val stepNormSq: FloatArray)
 
         val flat = ArrayList<Item>()
         for (si in speakerNormClips.indices) {
             for (norm in speakerNormClips[si]) {
-                flat.add(Item(si, norm, norm.size / WAKE_CHANNELS))
+                val st = norm.size / WAKE_CHANNELS
+                flat.add(Item(si, norm, st, computeStepNormSq(norm, st)))
+            }
+        }
+        val n = flat.size
+        // Exploit symmetry cos(i, j) == cos(j, i) to halve O(N^2) cross-correlation work.
+        val cosSums = FloatArray(n)
+        for (i in 0 until n) {
+            val fi = flat[i]
+            for (j in i + 1 until n) {
+                val fj = flat[j]
+                val packed = bestRelativeShiftFast(fi.norm, fj.norm, fi.stepNormSq, fj.stepNormSq, fi.steps, fj.steps)
+                val c = Float.fromBits(packed.toInt())
+                cosSums[i] += c
+                cosSums[j] += c
             }
         }
         var medoid = 0
         var bestSum = Float.NEGATIVE_INFINITY
-        for (i in flat.indices) {
-            var sum = 0f
-            for (j in flat.indices) {
-                if (i != j) {
-                    sum += bestRelativeShift(flat[i].norm, flat[j].norm, flat[i].steps, flat[j].steps).second
-                }
-            }
-            if (sum > bestSum) {
-                bestSum = sum
+        for (i in 0 until n) {
+            if (cosSums[i] > bestSum) {
+                bestSum = cosSums[i]
                 medoid = i
             }
         }
-        val shifts = IntArray(flat.size) { idx ->
+        val fm = flat[medoid]
+        val shifts = IntArray(n) { idx ->
             if (idx == medoid) 0
-            else bestRelativeShift(flat[medoid].norm, flat[idx].norm, flat[medoid].steps, flat[idx].steps).first
+            else {
+                val fi = flat[idx]
+                (bestRelativeShiftFast(fm.norm, fi.norm, fm.stepNormSq, fi.stepNormSq, fm.steps, fi.steps) shr 32).toInt()
+            }
         }
         val timelineLen = max(WAKE_STEPS + 2, flat[medoid].steps)
         val stepEnergy = FloatArray(timelineLen)
@@ -344,7 +379,8 @@ internal object WakeTrainer {
 
     private class NegativePool(
         val negPack: NegativePack,
-        val lut: FloatArray,
+        val normBias: FloatArray,
+        val normScale: FloatArray,
         val localClips: List<FloatArray>,
         val hhHandles: IntArray,
         val talkHandles: IntArray,
@@ -359,7 +395,7 @@ internal object WakeTrainer {
         fun readHandle(handle: Int, dst: FloatArray, tmpNeg: FloatArray) {
             when (handleKind(handle)) {
                 KIND_NEG_PACK -> {
-                    negPack.readNormalizedTrainWindow(handleClip(handle), handleStep(handle), lut, dst)
+                    negPack.readNormalizedTrainWindowAffine(handleClip(handle), handleStep(handle), normBias, normScale, dst)
                 }
                 KIND_LOCAL -> {
                     val clip = localClips[handleClip(handle)]
@@ -438,7 +474,8 @@ internal object WakeTrainer {
 
     private fun buildNegativePool(
         negPack: NegativePack,
-        lut: FloatArray,
+        normBias: FloatArray,
+        normScale: FloatArray,
         normHousehold: List<FloatArray>,
         normTalks: List<FloatArray>,
         normSimilar: List<FloatArray>,
@@ -544,7 +581,8 @@ internal object WakeTrainer {
 
         return NegativePool(
             negPack = negPack,
-            lut = lut,
+            normBias = normBias,
+            normScale = normScale,
             localClips = localClips,
             hhHandles = hhHandles,
             talkHandles = talkHandles,
@@ -607,6 +645,13 @@ internal object WakeTrainer {
         }
         val gain = if (farMode) 0.64f + rng.nextFloat() * 0.34f else 0.86f + rng.nextFloat() * 0.34f
         val noiseStd = if (farMode) 0.05f + rng.nextFloat() * 0.14f else 0.05f + rng.nextFloat() * 0.13f
+        val oneMinusMixPos = 1f - mixPos
+        val oneMinusMixBg = 1f - mixBg
+        val wA = oneMinusMixPos * oneMinusMixBg * gain
+        val wB = mixPos * oneMinusMixBg * gain
+        val wBg = mixBg * gain
+        val nScale = noiseStd * 1.7320508f * (1f / 2147483648.0f)
+        var ns = rng.nextUInt().let { if (it == 0) 0x9E3779B9.toInt() else it }
 
         if (stretch) {
             val center = (WAKE_STEPS - 1) * 0.5f
@@ -614,41 +659,58 @@ internal object WakeTrainer {
                 val src = center + (s - center) * rate
                 val dstOff = s * WAKE_CHANNELS
                 if (src < 0f || src > WAKE_STEPS - 1) {
-                    for (c in 0 until WAKE_CHANNELS) {
-                        var v = bgFrame[c] * (1f - mixPos) + b[dstOff + c] * mixPos
-                        if (hasBg) v = v * (1f - mixBg) + tmpBg[dstOff + c] * mixBg
-                        dst[dstOff + c] = v * gain + rng.nextUnitNoise() * noiseStd
+                    if (hasBg) {
+                        for (c in 0 until WAKE_CHANNELS) {
+                            val v = bgFrame[c] * wA + b[dstOff + c] * wB + tmpBg[dstOff + c] * wBg
+                            ns = ns xor (ns shl 13); ns = ns xor (ns ushr 17); ns = ns xor (ns shl 5)
+                            dst[dstOff + c] = v + ns.toFloat() * nScale
+                        }
+                    } else {
+                        for (c in 0 until WAKE_CHANNELS) {
+                            val v = bgFrame[c] * wA + b[dstOff + c] * wB
+                            ns = ns xor (ns shl 13); ns = ns xor (ns ushr 17); ns = ns xor (ns shl 5)
+                            dst[dstOff + c] = v + ns.toFloat() * nScale
+                        }
                     }
                 } else {
                     val lo = floor(src).toInt()
                     val hi = min(WAKE_STEPS - 1, lo + 1)
                     val alpha = src - lo
-                    val oneMinusAlpha = 1f - alpha
+                    val wLo = (1f - alpha) * wA
+                    val wHi = alpha * wA
                     val oLo = lo * WAKE_CHANNELS
                     val oHi = hi * WAKE_CHANNELS
-                    for (c in 0 until WAKE_CHANNELS) {
-                        val av = a[oLo + c] * oneMinusAlpha + a[oHi + c] * alpha
-                        var v = av * (1f - mixPos) + b[dstOff + c] * mixPos
-                        if (hasBg) v = v * (1f - mixBg) + tmpBg[dstOff + c] * mixBg
-                        dst[dstOff + c] = v * gain + rng.nextUnitNoise() * noiseStd
+                    if (hasBg) {
+                        for (c in 0 until WAKE_CHANNELS) {
+                            val v = a[oLo + c] * wLo + a[oHi + c] * wHi + b[dstOff + c] * wB + tmpBg[dstOff + c] * wBg
+                            ns = ns xor (ns shl 13); ns = ns xor (ns ushr 17); ns = ns xor (ns shl 5)
+                            dst[dstOff + c] = v + ns.toFloat() * nScale
+                        }
+                    } else {
+                        for (c in 0 until WAKE_CHANNELS) {
+                            val v = a[oLo + c] * wLo + a[oHi + c] * wHi + b[dstOff + c] * wB
+                            ns = ns xor (ns shl 13); ns = ns xor (ns ushr 17); ns = ns xor (ns shl 5)
+                            dst[dstOff + c] = v + ns.toFloat() * nScale
+                        }
                     }
                 }
             }
         } else {
-            val oneMinusMixPos = 1f - mixPos
-            val oneMinusMixBg = 1f - mixBg
             if (hasBg) {
                 for (i in 0 until WAKE_INPUTS) {
-                    val v = (a[i] * oneMinusMixPos + b[i] * mixPos) * oneMinusMixBg + tmpBg[i] * mixBg
-                    dst[i] = v * gain + rng.nextUnitNoise() * noiseStd
+                    val v = a[i] * wA + b[i] * wB + tmpBg[i] * wBg
+                    ns = ns xor (ns shl 13); ns = ns xor (ns ushr 17); ns = ns xor (ns shl 5)
+                    dst[i] = v + ns.toFloat() * nScale
                 }
             } else {
                 for (i in 0 until WAKE_INPUTS) {
-                    val v = a[i] * oneMinusMixPos + b[i] * mixPos
-                    dst[i] = v * gain + rng.nextUnitNoise() * noiseStd
+                    val v = a[i] * wA + b[i] * wB
+                    ns = ns xor (ns shl 13); ns = ns xor (ns ushr 17); ns = ns xor (ns shl 5)
+                    dst[i] = v + ns.toFloat() * nScale
                 }
             }
         }
+        rng.state = ns
 
         if (negPool.speechTailHandles.isNotEmpty() && rng.nextFloat() < 0.30f) {
             val shiftLeft = if (alignedSpeechEnd >= 14) (1 + rng.nextInt(2)) else 1
@@ -730,7 +792,7 @@ internal object WakeTrainer {
         }
     }
 
-    private class HeadTrainer(seed: Int, maxClipSteps: Int) {
+    private class HeadTrainer(seed: Int) {
         private val rng = MulberryRng(seed)
         private var dropState = (seed xor 0x243F6A88).let { if (it == 0) 0x13579BDF else it }
         val pw = glorot(WAKE_CHANNELS * PROJ_DIM, WAKE_CHANNELS, PROJ_DIM)
@@ -757,7 +819,8 @@ internal object WakeTrainer {
         private val xBuf = FloatArray(WAKE_INPUTS)
         private val tmpBg = FloatArray(WAKE_INPUTS)
         private val tmpAux = FloatArray(WAKE_INPUTS)
-        private val xDrop = FloatArray(WAKE_INPUTS)
+        private val keptCh = IntArray(WAKE_CHANNELS)
+        private var nKeptCh = 0
         private val proj = FloatArray(PROJ_INPUTS)
         private val projMask = FloatArray(PROJ_INPUTS)
         private val hid = FloatArray(HIDDEN_DIM)
@@ -765,15 +828,22 @@ internal object WakeTrainer {
         private val activeHidIdx = IntArray(HIDDEN_DIM)
         private val activeHidVal = FloatArray(HIDDEN_DIM)
         private val dProj = FloatArray(PROJ_INPUTS)
-        private val activeProjIdx = IntArray(PROJ_DIM)
-        private val activeProjVal = FloatArray(PROJ_DIM)
+        private val actDpSteps = IntArray(WAKE_STEPS)
+        private val actDpScaled = FloatArray(PROJ_INPUTS)
         private val gPw = FloatArray(pw.size)
         private val gPb = FloatArray(pb.size)
         private val gW1 = FloatArray(w1.size)
         private val gB1 = FloatArray(b1.size)
         private val gW2 = FloatArray(w2.size)
         private var gB2 = 0f
-        private val clipProjBuf = FloatArray(maxClipSteps * PROJ_DIM)
+        private val pwFused = FloatArray(pw.size)
+        private val pbFused = FloatArray(pb.size)
+        private var allTrainProj = FloatArray(0)
+        private var trainProjOffsets = IntArray(0)
+        private var allLocalProj = FloatArray(0)
+        private var localProjOffsets = IntArray(0)
+        private var coreProjBuf = FloatArray(0)
+        private val synthProjTmp = FloatArray(PROJ_INPUTS)
 
         private fun glorot(size: Int, fanIn: Int, fanOut: Int): FloatArray {
             val limit = sqrt(6.0 / (fanIn + fanOut)).toFloat()
@@ -793,87 +863,180 @@ internal object WakeTrainer {
         // JIT compiles every hot inner loop to native VFPv4/NEON code within the first epoch.
 
         private fun scoreProjectedInBuf(buf: FloatArray, startOffset: Int): Float {
-            val h = hid
             val b1 = this.b1
             val w1 = this.w1
-            b1.copyInto(h)
-            for (i in 0 until PROJ_INPUTS) {
-                val x = buf[startOffset + i]
-                if (x == 0f) continue
-                val base = i * HIDDEN_DIM
-                for (j in 0 until HIDDEN_DIM) h[j] += x * w1[base + j]
-            }
-            var logit = b2
             val w2 = this.w2
-            for (j in 0 until HIDDEN_DIM) {
-                val v = h[j]
-                if (v > 0f) logit += v * w2[j]
+            var logit = b2
+            var jOff = 0
+            while (jOff < HIDDEN_DIM) {
+                var h0 = b1[jOff]; var h1 = b1[jOff + 1]; var h2 = b1[jOff + 2]; var h3 = b1[jOff + 3]
+                var h4 = b1[jOff + 4]; var h5 = b1[jOff + 5]; var h6 = b1[jOff + 6]; var h7 = b1[jOff + 7]
+                var base = jOff
+                for (i in 0 until PROJ_INPUTS) {
+                    val x = buf[startOffset + i]
+                    if (x != 0f) {
+                        h0 += x * w1[base]; h1 += x * w1[base + 1]
+                        h2 += x * w1[base + 2]; h3 += x * w1[base + 3]
+                        h4 += x * w1[base + 4]; h5 += x * w1[base + 5]
+                        h6 += x * w1[base + 6]; h7 += x * w1[base + 7]
+                    }
+                    base += HIDDEN_DIM
+                }
+                if (h0 > 0f) logit += h0 * w2[jOff]
+                if (h1 > 0f) logit += h1 * w2[jOff + 1]
+                if (h2 > 0f) logit += h2 * w2[jOff + 2]
+                if (h3 > 0f) logit += h3 * w2[jOff + 3]
+                if (h4 > 0f) logit += h4 * w2[jOff + 4]
+                if (h5 > 0f) logit += h5 * w2[jOff + 5]
+                if (h6 > 0f) logit += h6 * w2[jOff + 6]
+                if (h7 > 0f) logit += h7 * w2[jOff + 7]
+                jOff += 8
             }
             return 1f / (1f + exp(-logit.coerceIn(-30f, 30f)))
+        }
+
+        private fun prepareFusedQuantProjection(normBias: FloatArray, normScale: FloatArray) {
+            val pw = this.pw
+            val pb = this.pb
+            val pwF = this.pwFused
+            val pbF = this.pbFused
+            pb.copyInto(pbF)
+            var base = 0
+            for (c in 0 until WAKE_CHANNELS) {
+                val bias = normBias[c]
+                val sc = normScale[c]
+                for (k in 0 until PROJ_DIM) {
+                    val w = pw[base + k]
+                    pbF[k] += bias * w
+                    pwF[base + k] = sc * w
+                }
+                base += PROJ_DIM
+            }
+        }
+
+        private fun projectOneQuantizedFrameFused(
+            data: ByteArray,
+            srcOff: Int,
+            dst: FloatArray,
+            pOff: Int,
+        ) {
+            val pwF = this.pwFused
+            val pbF = this.pbFused
+            var p0 = pbF[0]; var p1 = pbF[1]; var p2 = pbF[2]; var p3 = pbF[3]
+            var p4 = pbF[4]; var p5 = pbF[5]; var p6 = pbF[6]; var p7 = pbF[7]
+            var p8 = pbF[8]; var p9 = pbF[9]; var p10 = pbF[10]; var p11 = pbF[11]
+            var p12 = pbF[12]; var p13 = pbF[13]; var p14 = pbF[14]; var p15 = pbF[15]
+            var base = 0
+            for (c in 0 until WAKE_CHANNELS) {
+                val q = (data[srcOff + c].toInt() and 0xFF).toFloat()
+                if (q != 0f) {
+                    p0 += q * pwF[base]; p1 += q * pwF[base + 1]; p2 += q * pwF[base + 2]; p3 += q * pwF[base + 3]
+                    p4 += q * pwF[base + 4]; p5 += q * pwF[base + 5]; p6 += q * pwF[base + 6]; p7 += q * pwF[base + 7]
+                    p8 += q * pwF[base + 8]; p9 += q * pwF[base + 9]; p10 += q * pwF[base + 10]; p11 += q * pwF[base + 11]
+                    p12 += q * pwF[base + 12]; p13 += q * pwF[base + 13]; p14 += q * pwF[base + 14]; p15 += q * pwF[base + 15]
+                }
+                base += PROJ_DIM
+            }
+            dst[pOff] = if (p0 > 0f) p0 else 0f; dst[pOff + 1] = if (p1 > 0f) p1 else 0f
+            dst[pOff + 2] = if (p2 > 0f) p2 else 0f; dst[pOff + 3] = if (p3 > 0f) p3 else 0f
+            dst[pOff + 4] = if (p4 > 0f) p4 else 0f; dst[pOff + 5] = if (p5 > 0f) p5 else 0f
+            dst[pOff + 6] = if (p6 > 0f) p6 else 0f; dst[pOff + 7] = if (p7 > 0f) p7 else 0f
+            dst[pOff + 8] = if (p8 > 0f) p8 else 0f; dst[pOff + 9] = if (p9 > 0f) p9 else 0f
+            dst[pOff + 10] = if (p10 > 0f) p10 else 0f; dst[pOff + 11] = if (p11 > 0f) p11 else 0f
+            dst[pOff + 12] = if (p12 > 0f) p12 else 0f; dst[pOff + 13] = if (p13 > 0f) p13 else 0f
+            dst[pOff + 14] = if (p14 > 0f) p14 else 0f; dst[pOff + 15] = if (p15 > 0f) p15 else 0f
         }
 
         private fun projectOneLocalFrame(src: FloatArray, xOff: Int, dst: FloatArray, pOff: Int) {
             val pw = this.pw
             val pb = this.pb
-            for (k in 0 until PROJ_DIM) dst[pOff + k] = pb[k]
+            var p0 = pb[0]; var p1 = pb[1]; var p2 = pb[2]; var p3 = pb[3]
+            var p4 = pb[4]; var p5 = pb[5]; var p6 = pb[6]; var p7 = pb[7]
+            var p8 = pb[8]; var p9 = pb[9]; var p10 = pb[10]; var p11 = pb[11]
+            var p12 = pb[12]; var p13 = pb[13]; var p14 = pb[14]; var p15 = pb[15]
             var base = 0
             for (c in 0 until WAKE_CHANNELS) {
                 val x = src[xOff + c]
-                for (k in 0 until PROJ_DIM) dst[pOff + k] += x * pw[base + k]
+                p0 += x * pw[base]; p1 += x * pw[base + 1]; p2 += x * pw[base + 2]; p3 += x * pw[base + 3]
+                p4 += x * pw[base + 4]; p5 += x * pw[base + 5]; p6 += x * pw[base + 6]; p7 += x * pw[base + 7]
+                p8 += x * pw[base + 8]; p9 += x * pw[base + 9]; p10 += x * pw[base + 10]; p11 += x * pw[base + 11]
+                p12 += x * pw[base + 12]; p13 += x * pw[base + 13]; p14 += x * pw[base + 14]; p15 += x * pw[base + 15]
                 base += PROJ_DIM
             }
-            for (k in 0 until PROJ_DIM) {
-                if (dst[pOff + k] < 0f) dst[pOff + k] = 0f
-            }
+            dst[pOff] = if (p0 > 0f) p0 else 0f; dst[pOff + 1] = if (p1 > 0f) p1 else 0f
+            dst[pOff + 2] = if (p2 > 0f) p2 else 0f; dst[pOff + 3] = if (p3 > 0f) p3 else 0f
+            dst[pOff + 4] = if (p4 > 0f) p4 else 0f; dst[pOff + 5] = if (p5 > 0f) p5 else 0f
+            dst[pOff + 6] = if (p6 > 0f) p6 else 0f; dst[pOff + 7] = if (p7 > 0f) p7 else 0f
+            dst[pOff + 8] = if (p8 > 0f) p8 else 0f; dst[pOff + 9] = if (p9 > 0f) p9 else 0f
+            dst[pOff + 10] = if (p10 > 0f) p10 else 0f; dst[pOff + 11] = if (p11 > 0f) p11 else 0f
+            dst[pOff + 12] = if (p12 > 0f) p12 else 0f; dst[pOff + 13] = if (p13 > 0f) p13 else 0f
+            dst[pOff + 14] = if (p14 > 0f) p14 else 0f; dst[pOff + 15] = if (p15 > 0f) p15 else 0f
         }
 
-        private fun projectLocalClip(clip: FloatArray): Int {
-            val steps = clip.size / WAKE_CHANNELS
-            for (s in 0 until steps) {
-                projectOneLocalFrame(clip, s * WAKE_CHANNELS, clipProjBuf, s * PROJ_DIM)
-            }
-            return steps
-        }
-
-        private fun forwardProjectFrame(xOff: Int, pOff: Int, invKeepIn: Float, invKeepProj: Float) {
+        private fun forwardProjectSample(invKeepIn: Float, invKeepProj: Float) {
             val xBuf = this.xBuf
-            val xDrop = this.xDrop
             val pw = this.pw
             val pb = this.pb
             val proj = this.proj
             val projMask = this.projMask
+            val kept = this.keptCh
             var ds = dropState
-
-            for (k in 0 until PROJ_DIM) proj[pOff + k] = pb[k]
-            var base = 0
+            var nKept = 0
             for (c in 0 until WAKE_CHANNELS) {
                 ds = ds xor (ds shl 13)
                 ds = ds xor (ds ushr 17)
                 ds = ds xor (ds shl 5)
-                if ((ds ushr 8) < INPUT_DROPOUT_INT) {
-                    xDrop[xOff + c] = 0f
-                } else {
-                    val xv = xBuf[xOff + c] * invKeepIn
-                    xDrop[xOff + c] = xv
-                    for (k in 0 until PROJ_DIM) proj[pOff + k] += xv * pw[base + k]
+                if ((ds ushr 8) >= INPUT_DROPOUT_INT) {
+                    kept[nKept++] = c
                 }
-                base += PROJ_DIM
             }
-            for (k in 0 until PROJ_DIM) {
-                val v = proj[pOff + k]
-                if (v <= 0f) {
-                    proj[pOff + k] = 0f
-                    projMask[pOff + k] = 0f
-                } else {
-                    ds = ds xor (ds shl 13)
-                    ds = ds xor (ds ushr 17)
-                    ds = ds xor (ds shl 5)
-                    if ((ds ushr 8) < PROJ_DROPOUT_INT) {
+            nKeptCh = nKept
+
+            val pb0 = pb[0]; val pb1 = pb[1]; val pb2 = pb[2]; val pb3 = pb[3]
+            val pb4 = pb[4]; val pb5 = pb[5]; val pb6 = pb[6]; val pb7 = pb[7]
+            val pb8 = pb[8]; val pb9 = pb[9]; val pb10 = pb[10]; val pb11 = pb[11]
+            val pb12 = pb[12]; val pb13 = pb[13]; val pb14 = pb[14]; val pb15 = pb[15]
+
+            for (s in 0 until WAKE_STEPS) {
+                val xOff = s * WAKE_CHANNELS
+                val pOff = s * PROJ_DIM
+                var p0 = 0f; var p1 = 0f; var p2 = 0f; var p3 = 0f
+                var p4 = 0f; var p5 = 0f; var p6 = 0f; var p7 = 0f
+                var p8 = 0f; var p9 = 0f; var p10 = 0f; var p11 = 0f
+                var p12 = 0f; var p13 = 0f; var p14 = 0f; var p15 = 0f
+                for (ki in 0 until nKept) {
+                    val c = kept[ki]
+                    val xv = xBuf[xOff + c]
+                    val base = c * PROJ_DIM
+                    p0 += xv * pw[base]; p1 += xv * pw[base + 1]; p2 += xv * pw[base + 2]; p3 += xv * pw[base + 3]
+                    p4 += xv * pw[base + 4]; p5 += xv * pw[base + 5]; p6 += xv * pw[base + 6]; p7 += xv * pw[base + 7]
+                    p8 += xv * pw[base + 8]; p9 += xv * pw[base + 9]; p10 += xv * pw[base + 10]; p11 += xv * pw[base + 11]
+                    p12 += xv * pw[base + 12]; p13 += xv * pw[base + 13]; p14 += xv * pw[base + 14]; p15 += xv * pw[base + 15]
+                }
+                proj[pOff] = pb0 + p0 * invKeepIn; proj[pOff + 1] = pb1 + p1 * invKeepIn
+                proj[pOff + 2] = pb2 + p2 * invKeepIn; proj[pOff + 3] = pb3 + p3 * invKeepIn
+                proj[pOff + 4] = pb4 + p4 * invKeepIn; proj[pOff + 5] = pb5 + p5 * invKeepIn
+                proj[pOff + 6] = pb6 + p6 * invKeepIn; proj[pOff + 7] = pb7 + p7 * invKeepIn
+                proj[pOff + 8] = pb8 + p8 * invKeepIn; proj[pOff + 9] = pb9 + p9 * invKeepIn
+                proj[pOff + 10] = pb10 + p10 * invKeepIn; proj[pOff + 11] = pb11 + p11 * invKeepIn
+                proj[pOff + 12] = pb12 + p12 * invKeepIn; proj[pOff + 13] = pb13 + p13 * invKeepIn
+                proj[pOff + 14] = pb14 + p14 * invKeepIn; proj[pOff + 15] = pb15 + p15 * invKeepIn
+                for (k in 0 until PROJ_DIM) {
+                    val v = proj[pOff + k]
+                    if (v <= 0f) {
                         proj[pOff + k] = 0f
                         projMask[pOff + k] = 0f
                     } else {
-                        proj[pOff + k] = v * invKeepProj
-                        projMask[pOff + k] = invKeepProj
+                        ds = ds xor (ds shl 13)
+                        ds = ds xor (ds ushr 17)
+                        ds = ds xor (ds shl 5)
+                        if ((ds ushr 8) < PROJ_DROPOUT_INT) {
+                            proj[pOff + k] = 0f
+                            projMask[pOff + k] = 0f
+                        } else {
+                            proj[pOff + k] = v * invKeepProj
+                            projMask[pOff + k] = invKeepProj
+                        }
                     }
                 }
             }
@@ -883,15 +1046,28 @@ internal object WakeTrainer {
         private fun forwardHiddenAndLogit(invKeepHid: Float): Float {
             val proj = this.proj
             val w1 = this.w1
+            val b1 = this.b1
             val hid = this.hid
             val hidMask = this.hidMask
             val w2 = this.w2
-            b1.copyInto(hid)
-            for (i in 0 until PROJ_INPUTS) {
-                val pv = proj[i]
-                if (pv == 0f) continue
-                val base = i * HIDDEN_DIM
-                for (j in 0 until HIDDEN_DIM) hid[j] += pv * w1[base + j]
+            var jOff = 0
+            while (jOff < HIDDEN_DIM) {
+                var h0 = b1[jOff]; var h1 = b1[jOff + 1]; var h2 = b1[jOff + 2]; var h3 = b1[jOff + 3]
+                var h4 = b1[jOff + 4]; var h5 = b1[jOff + 5]; var h6 = b1[jOff + 6]; var h7 = b1[jOff + 7]
+                var base = jOff
+                for (i in 0 until PROJ_INPUTS) {
+                    val pv = proj[i]
+                    if (pv != 0f) {
+                        h0 += pv * w1[base]; h1 += pv * w1[base + 1]
+                        h2 += pv * w1[base + 2]; h3 += pv * w1[base + 3]
+                        h4 += pv * w1[base + 4]; h5 += pv * w1[base + 5]
+                        h6 += pv * w1[base + 6]; h7 += pv * w1[base + 7]
+                    }
+                    base += HIDDEN_DIM
+                }
+                hid[jOff] = h0; hid[jOff + 1] = h1; hid[jOff + 2] = h2; hid[jOff + 3] = h3
+                hid[jOff + 4] = h4; hid[jOff + 5] = h5; hid[jOff + 6] = h6; hid[jOff + 7] = h7
+                jOff += 8
             }
             var ds = dropState
             var logit = b2
@@ -952,11 +1128,23 @@ internal object WakeTrainer {
                 if (pv != 0f) {
                     val base = i * HIDDEN_DIM
                     var dp = 0f
-                    for (a in 0 until activeCount) {
-                        val j = actIdx[a]
+                    var a = 0
+                    while (a + 4 <= activeCount) {
+                        val j0 = base + actIdx[a]; val d0 = actVal[a]
+                        val j1 = base + actIdx[a + 1]; val d1 = actVal[a + 1]
+                        val j2 = base + actIdx[a + 2]; val d2 = actVal[a + 2]
+                        val j3 = base + actIdx[a + 3]; val d3 = actVal[a + 3]
+                        gW1[j0] += pv * d0; gW1[j1] += pv * d1
+                        gW1[j2] += pv * d2; gW1[j3] += pv * d3
+                        dp += w1[j0] * d0 + w1[j1] * d1 + w1[j2] * d2 + w1[j3] * d3
+                        a += 4
+                    }
+                    while (a < activeCount) {
+                        val j = base + actIdx[a]
                         val dh = actVal[a]
-                        gW1[base + j] += pv * dh
-                        dp += w1[base + j] * dh
+                        gW1[j] += pv * dh
+                        dp += w1[j] * dh
+                        a++
                     }
                     dProj[i] = dp * projMask[i]
                 } else {
@@ -966,33 +1154,61 @@ internal object WakeTrainer {
             return true
         }
 
-        private fun backwardProjectFrame(xOff: Int, pOff: Int) {
+        private fun backwardProjectSample(invKeepIn: Float) {
             val dProj = this.dProj
             val gPb = this.gPb
-            val actIdx = this.activeProjIdx
-            val actVal = this.activeProjVal
-            var activeCount = 0
-            for (k in 0 until PROJ_DIM) {
-                val dp = dProj[pOff + k]
-                if (dp != 0f) {
-                    gPb[k] += dp
-                    actIdx[activeCount] = k
-                    actVal[activeCount] = dp
-                    activeCount++
-                }
-            }
-            if (activeCount == 0) return
-            val xDrop = this.xDrop
-            val gPw = this.gPw
-            var base = 0
-            for (c in 0 until WAKE_CHANNELS) {
-                val xv = xDrop[xOff + c]
-                if (xv != 0f) {
-                    for (a in 0 until activeCount) {
-                        gPw[base + actIdx[a]] += xv * actVal[a]
+            val actSteps = this.actDpSteps
+            val actDp = this.actDpScaled
+            var nAct = 0
+            for (s in 0 until WAKE_STEPS) {
+                val pOff = s * PROJ_DIM
+                var any = false
+                for (k in 0 until PROJ_DIM) {
+                    if (dProj[pOff + k] != 0f) {
+                        any = true
+                        break
                     }
                 }
-                base += PROJ_DIM
+                if (!any) continue
+                val dstOff = nAct * PROJ_DIM
+                for (k in 0 until PROJ_DIM) {
+                    val dp = dProj[pOff + k]
+                    gPb[k] += dp
+                    actDp[dstOff + k] = dp * invKeepIn
+                }
+                actSteps[nAct++] = s * WAKE_CHANNELS
+            }
+            if (nAct == 0) return
+
+            val xBuf = this.xBuf
+            val kept = this.keptCh
+            val nKept = this.nKeptCh
+            val gPw = this.gPw
+            // Channel-outer loop loads and stores gPw[c][0..15] once per sample instead of 16x.
+            for (ki in 0 until nKept) {
+                val c = kept[ki]
+                val base = c * PROJ_DIM
+                var g0 = gPw[base]; var g1 = gPw[base + 1]; var g2 = gPw[base + 2]; var g3 = gPw[base + 3]
+                var g4 = gPw[base + 4]; var g5 = gPw[base + 5]; var g6 = gPw[base + 6]; var g7 = gPw[base + 7]
+                var g8 = gPw[base + 8]; var g9 = gPw[base + 9]; var g10 = gPw[base + 10]; var g11 = gPw[base + 11]
+                var g12 = gPw[base + 12]; var g13 = gPw[base + 13]; var g14 = gPw[base + 14]; var g15 = gPw[base + 15]
+                var dpOff = 0
+                for (si in 0 until nAct) {
+                    val xv = xBuf[actSteps[si] + c]
+                    g0 += xv * actDp[dpOff]; g1 += xv * actDp[dpOff + 1]
+                    g2 += xv * actDp[dpOff + 2]; g3 += xv * actDp[dpOff + 3]
+                    g4 += xv * actDp[dpOff + 4]; g5 += xv * actDp[dpOff + 5]
+                    g6 += xv * actDp[dpOff + 6]; g7 += xv * actDp[dpOff + 7]
+                    g8 += xv * actDp[dpOff + 8]; g9 += xv * actDp[dpOff + 9]
+                    g10 += xv * actDp[dpOff + 10]; g11 += xv * actDp[dpOff + 11]
+                    g12 += xv * actDp[dpOff + 12]; g13 += xv * actDp[dpOff + 13]
+                    g14 += xv * actDp[dpOff + 14]; g15 += xv * actDp[dpOff + 15]
+                    dpOff += PROJ_DIM
+                }
+                gPw[base] = g0; gPw[base + 1] = g1; gPw[base + 2] = g2; gPw[base + 3] = g3
+                gPw[base + 4] = g4; gPw[base + 5] = g5; gPw[base + 6] = g6; gPw[base + 7] = g7
+                gPw[base + 8] = g8; gPw[base + 9] = g9; gPw[base + 10] = g10; gPw[base + 11] = g11
+                gPw[base + 12] = g12; gPw[base + 13] = g13; gPw[base + 14] = g14; gPw[base + 15] = g15
             }
         }
 
@@ -1003,16 +1219,12 @@ internal object WakeTrainer {
             invKeepProj: Float,
             invKeepHid: Float,
         ) {
-            for (s in 0 until WAKE_STEPS) {
-                forwardProjectFrame(s * WAKE_CHANNELS, s * PROJ_DIM, invKeepIn, invKeepProj)
-            }
+            forwardProjectSample(invKeepIn, invKeepProj)
             val logit = forwardHiddenAndLogit(invKeepHid)
             val pred = 1f / (1f + exp(-logit.coerceIn(-30f, 30f)))
             val dLogit = (pred - target) * invBatch
             if (backwardHiddenLayer(dLogit)) {
-                for (s in 0 until WAKE_STEPS) {
-                    backwardProjectFrame(s * WAKE_CHANNELS, s * PROJ_DIM)
-                }
+                backwardProjectSample(invKeepIn)
             }
         }
 
@@ -1077,44 +1289,169 @@ internal object WakeTrainer {
             }
         }
 
-        suspend fun mineTopHardNegatives(pool: NegativePool, realQuota: Int, synthQuota: Int): IntArray {
+        private fun assembleSynthProjected(
+            spec: SynthSpec,
+            coreProj: FloatArray,
+            negProjBuf: FloatArray,
+            negProjOff: Int,
+            dst: FloatArray,
+        ) {
+            val pOff = spec.coreIdx * PROJ_INPUTS
+            when (spec.op) {
+                0 -> {
+                    for (s in 0 until WAKE_STEPS) {
+                        coreProj.copyInto(
+                            dst,
+                            s * PROJ_DIM,
+                            pOff + (WAKE_STEPS - 1 - s) * PROJ_DIM,
+                            pOff + (WAKE_STEPS - s) * PROJ_DIM,
+                        )
+                    }
+                }
+                in 1..4 -> {
+                    val ord = shuffleOrders[spec.op - 1]
+                    for (b in 0 until 4) {
+                        val srcStart = pOff + ord[b] * 4 * PROJ_DIM
+                        coreProj.copyInto(dst, b * 4 * PROJ_DIM, srcStart, srcStart + 4 * PROJ_DIM)
+                    }
+                }
+                5 -> {
+                    val cutF = spec.cut * PROJ_DIM
+                    coreProj.copyInto(dst, 0, pOff, pOff + cutF)
+                    negProjBuf.copyInto(dst, cutF, negProjOff + cutF, negProjOff + PROJ_INPUTS)
+                }
+                6 -> {
+                    val suffF = (WAKE_STEPS - spec.cut) * PROJ_DIM
+                    negProjBuf.copyInto(dst, 0, negProjOff, negProjOff + suffF)
+                    coreProj.copyInto(dst, suffF, pOff + suffF, pOff + PROJ_INPUTS)
+                }
+                8 -> {
+                    val shiftF = spec.cut2 * PROJ_DIM
+                    val cutF = spec.cut * PROJ_DIM
+                    coreProj.copyInto(dst, 0, pOff + shiftF, pOff + shiftF + cutF)
+                    negProjBuf.copyInto(dst, cutF, negProjOff + cutF, negProjOff + PROJ_INPUTS)
+                }
+                in 10..12 -> {
+                    val shift = spec.op - 10
+                    val rem = WAKE_STEPS - shift
+                    coreProj.copyInto(dst, 0, pOff + shift * PROJ_DIM, pOff + PROJ_INPUTS)
+                    for (s in rem until WAKE_STEPS) {
+                        coreProj.copyInto(dst, s * PROJ_DIM, pOff + (WAKE_STEPS - 1) * PROJ_DIM, pOff + PROJ_INPUTS)
+                    }
+                    val startF = spec.cut * PROJ_DIM
+                    val endF = max(spec.cut, spec.cut2) * PROJ_DIM
+                    negProjBuf.copyInto(dst, startF, negProjOff + startF, negProjOff + endF)
+                }
+                else -> {
+                    coreProj.copyInto(dst, 0, pOff, pOff + PROJ_INPUTS)
+                    val startF = spec.cut * PROJ_DIM
+                    val endF = spec.cut2 * PROJ_DIM
+                    negProjBuf.copyInto(dst, startF, negProjOff + startF, negProjOff + endF)
+                }
+            }
+        }
+
+        suspend fun mineTopHardNegatives(
+            pool: NegativePool,
+            normBias: FloatArray,
+            normScale: FloatArray,
+            realQuota: Int,
+            synthQuota: Int,
+        ): IntArray {
             val realPoolSize = pool.totalSize - pool.synthSpecs.size
             val realHeap = TopKHeap(min(realQuota, realPoolSize))
             val synthHeap = TopKHeap(min(synthQuota, pool.synthSpecs.size))
             val negPack = pool.negPack
-            val lut = pool.lut
-            val pw = this.pw
-            val pb = this.pb
-            val buf = clipProjBuf
+            val rawBytes = negPack.rawBytes
+            val trainStarts = negPack.trainClipStarts
+            prepareFusedQuantProjection(normBias, normScale)
 
+            // Allocate reusable flat projection caches once per trainer so synth mining skips 96-dim re-projection.
+            if (trainProjOffsets.size != negPack.trainClipCount) {
+                trainProjOffsets = IntArray(negPack.trainClipCount)
+                var tot = 0
+                for (ci in 0 until negPack.trainClipCount) {
+                    trainProjOffsets[ci] = tot
+                    tot += negPack.trainClipSteps(ci)
+                }
+                allTrainProj = FloatArray(tot * PROJ_DIM)
+            }
+            if (localProjOffsets.size != pool.localClips.size) {
+                localProjOffsets = IntArray(pool.localClips.size)
+                var tot = 0
+                for (ci in pool.localClips.indices) {
+                    localProjOffsets[ci] = tot
+                    tot += pool.localClips[ci].size / WAKE_CHANNELS
+                }
+                allLocalProj = FloatArray(tot * PROJ_DIM)
+            }
+            if (coreProjBuf.size != pool.corePos.size * PROJ_INPUTS) {
+                coreProjBuf = FloatArray(pool.corePos.size * PROJ_INPUTS)
+            }
+
+            val trProj = allTrainProj
             for (ci in 0 until negPack.trainClipCount) {
                 if ((ci and 15) == 0) coroutineContext.ensureActive()
-                val steps = negPack.projectTrainClipFrames(ci, lut, pw, pb, buf)
+                val steps = negPack.trainClipSteps(ci)
+                val baseStep = trainProjOffsets[ci]
+                var src = trainStarts[ci]
+                for (s in 0 until steps) {
+                    projectOneQuantizedFrameFused(rawBytes, src, trProj, (baseStep + s) * PROJ_DIM)
+                    src += WAKE_CHANNELS
+                }
                 var s = 0
                 while (s + WAKE_STEPS <= steps) {
-                    val score = scoreProjectedInBuf(buf, s * PROJ_DIM)
+                    val score = scoreProjectedInBuf(trProj, (baseStep + s) * PROJ_DIM)
                     realHeap.offer(packHandle(KIND_NEG_PACK, ci, s), score)
                     s += 2
                 }
             }
 
+            val locProj = allLocalProj
             for (ci in pool.localClips.indices) {
-                val steps = projectLocalClip(pool.localClips[ci])
+                val clip = pool.localClips[ci]
+                val steps = clip.size / WAKE_CHANNELS
+                val baseStep = localProjOffsets[ci]
+                for (s in 0 until steps) {
+                    projectOneLocalFrame(clip, s * WAKE_CHANNELS, locProj, (baseStep + s) * PROJ_DIM)
+                }
                 for (s in 0..steps - WAKE_STEPS) {
-                    val score = scoreProjectedInBuf(buf, s * PROJ_DIM)
+                    val score = scoreProjectedInBuf(locProj, (baseStep + s) * PROJ_DIM)
                     realHeap.offer(packHandle(KIND_LOCAL, ci, s), score)
                 }
             }
 
+            val coreP = coreProjBuf
+            for (ci in pool.corePos.indices) {
+                val p = pool.corePos[ci]
+                val dstBase = ci * PROJ_INPUTS
+                for (s in 0 until WAKE_STEPS) {
+                    projectOneLocalFrame(p, s * WAKE_CHANNELS, coreP, dstBase + s * PROJ_DIM)
+                }
+            }
+
+            val sTmp = synthProjTmp
             for (si in pool.synthSpecs.indices) {
                 if ((si and 63) == 0) coroutineContext.ensureActive()
-                val h = packHandle(KIND_SYNTH, si)
-                pool.readHandle(h, xBuf, tmpAux)
-                for (s in 0 until WAKE_STEPS) {
-                    projectOneLocalFrame(xBuf, s * WAKE_CHANNELS, proj, s * PROJ_DIM)
+                val spec = pool.synthSpecs[si]
+                val nh = spec.negHandle
+                val negBuf: FloatArray
+                val negOff: Int
+                if (spec.op >= 5) {
+                    if (handleKind(nh) == KIND_NEG_PACK) {
+                        negBuf = trProj
+                        negOff = (trainProjOffsets[handleClip(nh)] + handleStep(nh)) * PROJ_DIM
+                    } else {
+                        negBuf = locProj
+                        negOff = (localProjOffsets[handleClip(nh)] + handleStep(nh)) * PROJ_DIM
+                    }
+                } else {
+                    negBuf = coreP
+                    negOff = 0
                 }
-                val score = scoreProjectedInBuf(proj, 0)
-                synthHeap.offer(h, score)
+                assembleSynthProjected(spec, coreP, negBuf, negOff, sTmp)
+                val score = scoreProjectedInBuf(sTmp, 0)
+                synthHeap.offer(packHandle(KIND_SYNTH, si), score)
             }
 
             val merged = IntArray(realHeap.size + synthHeap.size)
@@ -1392,15 +1729,14 @@ internal object WakeTrainer {
     private suspend fun trainKotlinFallbackHead(
         seed: Int,
         negPack: NegativePack,
-        norm: NormStats,
         prep: PreparedHeadInputs,
         onEpochDone: () -> Unit,
     ): BottleneckHead {
         val rng = MulberryRng(seed)
-        val lut = negPack.buildNormLut(norm.mean, norm.scale)
         val negPool = buildNegativePool(
             negPack = negPack,
-            lut = lut,
+            normBias = prep.normBias,
+            normScale = prep.normScale,
             normHousehold = prep.normHousehold,
             normTalks = prep.normTalks,
             normSimilar = prep.normSimilar,
@@ -1409,13 +1745,7 @@ internal object WakeTrainer {
             rng = rng,
         )
 
-        var maxSteps = negPack.maxClipSteps
-        for (c in negPool.localClips) {
-            val st = c.size / WAKE_CHANNELS
-            if (st > maxSteps) maxSteps = st
-        }
-
-        val trainer = HeadTrainer(seed xor 0x5A5A5A, maxSteps)
+        val trainer = HeadTrainer(seed xor 0x5A5A5A)
         val posTarget = (prep.spCounts.size * 200).coerceIn(420, 660)
 
         val s1Neg = buildStageNegatives(
@@ -1440,7 +1770,7 @@ internal object WakeTrainer {
         val stages = arrayOf(0.0010f to 8, 0.00045f to 6)
         for ((lr, epochs) in stages) {
             coroutineContext.ensureActive()
-            val hard = trainer.mineTopHardNegatives(negPool, realQuota = 400, synthQuota = 160)
+            val hard = trainer.mineTopHardNegatives(negPool, prep.normBias, prep.normScale, realQuota = 400, synthQuota = 160)
             val negBatch = buildStageNegatives(
                 hardHandles = hard,
                 pool = negPool,
@@ -1738,7 +2068,6 @@ internal object WakeTrainer {
                         cvHead = trainKotlinFallbackHead(
                             seed = 1000 + fold * 97,
                             negPack = negPack,
-                            norm = foldNorm,
                             prep = foldPrep,
                             onEpochDone = ::tickEpoch,
                         )
@@ -1789,7 +2118,6 @@ internal object WakeTrainer {
                         trainKotlinFallbackHead(
                             seed = ensembleSeeds[idx],
                             negPack = negPack,
-                            norm = fullNorm,
                             prep = sharedFullPrep,
                             onEpochDone = ::tickEpoch,
                         )

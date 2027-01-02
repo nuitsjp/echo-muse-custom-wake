@@ -21,78 +21,196 @@ internal fun interface BlockFeatureConsumer {
 
 /** Continuously filters 24 kHz PCM and emits 1,280-sample blocks at 16 kHz. */
 internal class Downsample24k {
-    private val history = FloatArray(33)
-    private var index = 0
+    private val history = FloatArray(HISTORY * 2)
+    private var writeIndex = 0
     private var phase = 0
     private val block = FloatArray(PCM_BLOCK_16K)
     private var count = 0
 
-    // Two fractional phases, Hann-windowed low pass (7.5 kHz) before decimation.
-    private val kernels = Array(2) { p ->
-        val taps = DoubleArray(history.size) { i ->
-            val t = i - 16.0 - p * 0.5
-            (if (t == 0.0) 0.625 else sin(PI * 0.625 * t) / (PI * t)) *
-                (0.5 - 0.5 * cos(2.0 * PI * i / 32))
-        }
-        val sum = taps.sum()
-        FloatArray(taps.size) { (taps[it] / sum).toFloat() }
-    }
-
     fun reset() {
         history.fill(0f)
-        index = 0
+        writeIndex = 0
         phase = 0
         count = 0
     }
 
-    fun feed(samples: ShortArray, frames: Int, onBlock: (FloatArray) -> Unit) {
-        for (i in 0 until frames) {
-            history[index] = samples[i].toFloat()
-            if (phase != 1) {
-                val taps = kernels[phase / 2]
-                var at = index
-                var value = 0f
-                for (tap in taps) {
-                    value += tap * history[at]
-                    if (--at < 0) at = history.lastIndex
-                }
-                block[count++] = value.roundToInt().coerceIn(-32768, 32767).toFloat()
-                if (count == block.size) {
-                    count = 0
-                    onBlock(block)
-                }
+    private fun pushSlow(sample: Float, onBlock: (FloatArray) -> Unit) {
+        val slot = writeIndex
+        val hist = history
+        hist[slot] = sample
+        hist[slot + HISTORY] = sample
+        writeIndex = (slot + 1) and HISTORY_MASK
+        val ph = phase
+        if (ph != 1) {
+            val base = (slot + HISTORY - (TAPS_COUNT - 1)) and HISTORY_MASK
+            val taps = if (ph == 0) KERNEL_P0_REV else KERNEL_P2_REV
+            var value = 0f
+            for (t in 1 until TAPS_COUNT - 1) {
+                value += taps[t] * hist[base + t]
             }
-            if (++phase == 3) phase = 0
-            if (++index == history.size) index = 0
+            block[count++] = value.roundToInt().coerceIn(-32768, 32767).toFloat()
+            if (count == block.size) {
+                count = 0
+                onBlock(block)
+            }
+        }
+        phase = if (ph == 2) 0 else ph + 1
+    }
+
+    fun feed(samples: ShortArray, frames: Int, onBlock: (FloatArray) -> Unit) {
+        var i = 0
+        val hist = history
+        val blk = block
+        val k0 = KERNEL_P0_REV
+        val k2 = KERNEL_P2_REV
+        while (i < frames) {
+            if (phase == 0 && i + 6 <= frames && count + 4 <= PCM_BLOCK_16K) {
+                val maxBatches = minOf((frames - i) / 6, (PCM_BLOCK_16K - count) / 4)
+                var slot = writeIndex
+                var cnt = count
+                repeat(maxBatches) {
+                    val x0 = samples[i].toFloat()
+                    val x1 = samples[i + 1].toFloat()
+                    val x2 = samples[i + 2].toFloat()
+                    val x3 = samples[i + 3].toFloat()
+                    val x4 = samples[i + 4].toFloat()
+                    val x5 = samples[i + 5].toFloat()
+                    i += 6
+                    val s0 = slot
+                    val s1 = (slot + 1) and HISTORY_MASK
+                    val s2 = (slot + 2) and HISTORY_MASK
+                    val s3 = (slot + 3) and HISTORY_MASK
+                    val s4 = (slot + 4) and HISTORY_MASK
+                    val s5 = (slot + 5) and HISTORY_MASK
+                    hist[s0] = x0; hist[s0 + HISTORY] = x0
+                    hist[s1] = x1; hist[s1 + HISTORY] = x1
+                    hist[s2] = x2; hist[s2 + HISTORY] = x2
+                    hist[s3] = x3; hist[s3 + HISTORY] = x3
+                    hist[s4] = x4; hist[s4 + HISTORY] = x4
+                    hist[s5] = x5; hist[s5 + HISTORY] = x5
+                    val b0 = (s0 + HISTORY - (TAPS_COUNT - 1)) and HISTORY_MASK
+                    val b1 = b0 + 2
+                    val b2 = b0 + 3
+                    val b3 = b0 + 5
+                    var a0 = 0f
+                    var a1 = 0f
+                    var a2 = 0f
+                    var a3 = 0f
+                    for (t in 1 until TAPS_COUNT - 1) {
+                        val c0 = k0[t]
+                        val c2 = k2[t]
+                        a0 += c0 * hist[b0 + t]
+                        a1 += c2 * hist[b1 + t]
+                        a2 += c0 * hist[b2 + t]
+                        a3 += c2 * hist[b3 + t]
+                    }
+                    blk[cnt] = a0.roundToInt().coerceIn(-32768, 32767).toFloat()
+                    blk[cnt + 1] = a1.roundToInt().coerceIn(-32768, 32767).toFloat()
+                    blk[cnt + 2] = a2.roundToInt().coerceIn(-32768, 32767).toFloat()
+                    blk[cnt + 3] = a3.roundToInt().coerceIn(-32768, 32767).toFloat()
+                    cnt += 4
+                    slot = (slot + 6) and HISTORY_MASK
+                }
+                writeIndex = slot
+                count = cnt
+                if (cnt == PCM_BLOCK_16K) {
+                    count = 0
+                    onBlock(blk)
+                }
+            } else {
+                pushSlow(samples[i++].toFloat(), onBlock)
+            }
         }
     }
 
     fun feedLittleEndianBytes(bytes: ByteArray, byteCount: Int, onBlock: (FloatArray) -> Unit) {
         var b = 0
         val limit = byteCount - 1
+        val hist = history
+        val blk = block
+        val k0 = KERNEL_P0_REV
+        val k2 = KERNEL_P2_REV
         while (b < limit) {
-            val lo = bytes[b].toInt() and 0xFF
-            val hi = bytes[b + 1].toInt()
-            val sample = ((hi shl 8) or lo).toShort()
-            b += 2
-            history[index] = sample.toFloat()
-            if (phase != 1) {
-                val taps = kernels[phase / 2]
-                var at = index
-                var value = 0f
-                for (tap in taps) {
-                    value += tap * history[at]
-                    if (--at < 0) at = history.lastIndex
+            if (phase == 0 && b + 12 <= byteCount && count + 4 <= PCM_BLOCK_16K) {
+                val maxBatches = minOf((byteCount - b) / 12, (PCM_BLOCK_16K - count) / 4)
+                var slot = writeIndex
+                var cnt = count
+                repeat(maxBatches) {
+                    val x0 = (((bytes[b + 1].toInt()) shl 8) or (bytes[b].toInt() and 0xFF)).toShort().toFloat()
+                    val x1 = (((bytes[b + 3].toInt()) shl 8) or (bytes[b + 2].toInt() and 0xFF)).toShort().toFloat()
+                    val x2 = (((bytes[b + 5].toInt()) shl 8) or (bytes[b + 4].toInt() and 0xFF)).toShort().toFloat()
+                    val x3 = (((bytes[b + 7].toInt()) shl 8) or (bytes[b + 6].toInt() and 0xFF)).toShort().toFloat()
+                    val x4 = (((bytes[b + 9].toInt()) shl 8) or (bytes[b + 8].toInt() and 0xFF)).toShort().toFloat()
+                    val x5 = (((bytes[b + 11].toInt()) shl 8) or (bytes[b + 10].toInt() and 0xFF)).toShort().toFloat()
+                    b += 12
+                    val s0 = slot
+                    val s1 = (slot + 1) and HISTORY_MASK
+                    val s2 = (slot + 2) and HISTORY_MASK
+                    val s3 = (slot + 3) and HISTORY_MASK
+                    val s4 = (slot + 4) and HISTORY_MASK
+                    val s5 = (slot + 5) and HISTORY_MASK
+                    hist[s0] = x0; hist[s0 + HISTORY] = x0
+                    hist[s1] = x1; hist[s1 + HISTORY] = x1
+                    hist[s2] = x2; hist[s2 + HISTORY] = x2
+                    hist[s3] = x3; hist[s3 + HISTORY] = x3
+                    hist[s4] = x4; hist[s4 + HISTORY] = x4
+                    hist[s5] = x5; hist[s5 + HISTORY] = x5
+                    val b0 = (s0 + HISTORY - (TAPS_COUNT - 1)) and HISTORY_MASK
+                    val b1 = b0 + 2
+                    val b2 = b0 + 3
+                    val b3 = b0 + 5
+                    var a0 = 0f
+                    var a1 = 0f
+                    var a2 = 0f
+                    var a3 = 0f
+                    for (t in 1 until TAPS_COUNT - 1) {
+                        val c0 = k0[t]
+                        val c2 = k2[t]
+                        a0 += c0 * hist[b0 + t]
+                        a1 += c2 * hist[b1 + t]
+                        a2 += c0 * hist[b2 + t]
+                        a3 += c2 * hist[b3 + t]
+                    }
+                    blk[cnt] = a0.roundToInt().coerceIn(-32768, 32767).toFloat()
+                    blk[cnt + 1] = a1.roundToInt().coerceIn(-32768, 32767).toFloat()
+                    blk[cnt + 2] = a2.roundToInt().coerceIn(-32768, 32767).toFloat()
+                    blk[cnt + 3] = a3.roundToInt().coerceIn(-32768, 32767).toFloat()
+                    cnt += 4
+                    slot = (slot + 6) and HISTORY_MASK
                 }
-                block[count++] = value.roundToInt().coerceIn(-32768, 32767).toFloat()
-                if (count == block.size) {
+                writeIndex = slot
+                count = cnt
+                if (cnt == PCM_BLOCK_16K) {
                     count = 0
-                    onBlock(block)
+                    onBlock(blk)
                 }
+            } else {
+                val lo = bytes[b].toInt() and 0xFF
+                val hi = bytes[b + 1].toInt()
+                b += 2
+                pushSlow(((hi shl 8) or lo).toShort().toFloat(), onBlock)
             }
-            if (++phase == 3) phase = 0
-            if (++index == history.size) index = 0
         }
+    }
+
+    companion object {
+        private const val TAPS_COUNT = 33
+        private const val HISTORY = 64
+        private const val HISTORY_MASK = HISTORY - 1
+
+        // Two fractional phases, Hann-windowed low pass (7.5 kHz) before decimation, stored oldest-to-newest.
+        private fun buildReversedKernel(p: Int): FloatArray {
+            val taps = DoubleArray(TAPS_COUNT) { i ->
+                val t = i - 16.0 - p * 0.5
+                (if (t == 0.0) 0.625 else sin(PI * 0.625 * t) / (PI * t)) *
+                    (0.5 - 0.5 * cos(2.0 * PI * i / 32))
+            }
+            val sum = taps.sum()
+            return FloatArray(TAPS_COUNT) { idx -> (taps[TAPS_COUNT - 1 - idx] / sum).toFloat() }
+        }
+
+        private val KERNEL_P0_REV = buildReversedKernel(0)
+        private val KERNEL_P2_REV = buildReversedKernel(1)
     }
 }
 
@@ -116,12 +234,13 @@ internal class Downsample48k {
         history[slot] = sample
         history[slot + HISTORY] = sample
         writeIndex = (slot + 1) and HISTORY_MASK
-        if (phase == 0) {
+        val ph = phase
+        if (ph == 0) {
             val start = (slot + HISTORY - (TAPS_COUNT - 1)) and HISTORY_MASK
             val taps = KERNEL
             val hist = history
             var acc = 0f
-            for (i in 0 until TAPS_COUNT) {
+            for (i in 1 until TAPS_COUNT - 1) {
                 acc += taps[i] * hist[start + i]
             }
             block[count++] = acc.roundToInt().coerceIn(-32768, 32767).toFloat()
@@ -130,25 +249,119 @@ internal class Downsample48k {
                 onBlock(block)
             }
         }
-        if (++phase == 3) phase = 0
+        phase = if (ph == 2) 0 else ph + 1
     }
 
     fun feed(samples: ShortArray, frames: Int, onBlock: (FloatArray) -> Unit) {
         require(frames in 0..samples.size) { "Invalid PCM sample count" }
-        for (i in 0 until frames) {
-            pushSample(samples[i].toFloat(), onBlock)
+        var i = 0
+        val hist = history
+        val blk = block
+        val taps = KERNEL
+        while (i < frames) {
+            if (phase == 0 && i + 12 <= frames && count + 4 <= PCM_BLOCK_16K) {
+                val maxBatches = minOf((frames - i) / 12, (PCM_BLOCK_16K - count) / 4)
+                var slot = writeIndex
+                var cnt = count
+                repeat(maxBatches) {
+                    val s0 = slot
+                    for (k in 0 until 12) {
+                        val idx = (slot + k) and HISTORY_MASK
+                        val v = samples[i + k].toFloat()
+                        hist[idx] = v
+                        hist[idx + HISTORY] = v
+                    }
+                    i += 12
+                    val b0 = (s0 + HISTORY - (TAPS_COUNT - 1)) and HISTORY_MASK
+                    val b1 = b0 + 3
+                    val b2 = b0 + 6
+                    val b3 = b0 + 9
+                    var a0 = 0f
+                    var a1 = 0f
+                    var a2 = 0f
+                    var a3 = 0f
+                    for (t in 1 until TAPS_COUNT - 1) {
+                        val c = taps[t]
+                        a0 += c * hist[b0 + t]
+                        a1 += c * hist[b1 + t]
+                        a2 += c * hist[b2 + t]
+                        a3 += c * hist[b3 + t]
+                    }
+                    blk[cnt] = a0.roundToInt().coerceIn(-32768, 32767).toFloat()
+                    blk[cnt + 1] = a1.roundToInt().coerceIn(-32768, 32767).toFloat()
+                    blk[cnt + 2] = a2.roundToInt().coerceIn(-32768, 32767).toFloat()
+                    blk[cnt + 3] = a3.roundToInt().coerceIn(-32768, 32767).toFloat()
+                    cnt += 4
+                    slot = (slot + 12) and HISTORY_MASK
+                }
+                writeIndex = slot
+                count = cnt
+                if (cnt == PCM_BLOCK_16K) {
+                    count = 0
+                    onBlock(blk)
+                }
+            } else {
+                pushSample(samples[i++].toFloat(), onBlock)
+            }
         }
     }
 
     fun feedLittleEndianBytes(bytes: ByteArray, byteCount: Int, onBlock: (FloatArray) -> Unit) {
         var b = 0
         val limit = byteCount - 1
+        val hist = history
+        val blk = block
+        val taps = KERNEL
         while (b < limit) {
-            val lo = bytes[b].toInt() and 0xFF
-            val hi = bytes[b + 1].toInt()
-            val sample = ((hi shl 8) or lo).toShort().toFloat()
-            b += 2
-            pushSample(sample, onBlock)
+            if (phase == 0 && b + 24 <= byteCount && count + 4 <= PCM_BLOCK_16K) {
+                val maxBatches = minOf((byteCount - b) / 24, (PCM_BLOCK_16K - count) / 4)
+                var slot = writeIndex
+                var cnt = count
+                repeat(maxBatches) {
+                    val s0 = slot
+                    for (k in 0 until 12) {
+                        val off = b + (k shl 1)
+                        val v = (((bytes[off + 1].toInt()) shl 8) or (bytes[off].toInt() and 0xFF)).toShort().toFloat()
+                        val idx = (slot + k) and HISTORY_MASK
+                        hist[idx] = v
+                        hist[idx + HISTORY] = v
+                    }
+                    b += 24
+                    val b0 = (s0 + HISTORY - (TAPS_COUNT - 1)) and HISTORY_MASK
+                    val b1 = b0 + 3
+                    val b2 = b0 + 6
+                    val b3 = b0 + 9
+                    var a0 = 0f
+                    var a1 = 0f
+                    var a2 = 0f
+                    var a3 = 0f
+                    for (t in 1 until TAPS_COUNT - 1) {
+                        val c = taps[t]
+                        a0 += c * hist[b0 + t]
+                        a1 += c * hist[b1 + t]
+                        a2 += c * hist[b2 + t]
+                        a3 += c * hist[b3 + t]
+                    }
+                    blk[cnt] = a0.roundToInt().coerceIn(-32768, 32767).toFloat()
+                    blk[cnt + 1] = a1.roundToInt().coerceIn(-32768, 32767).toFloat()
+                    blk[cnt + 2] = a2.roundToInt().coerceIn(-32768, 32767).toFloat()
+                    blk[cnt + 3] = a3.roundToInt().coerceIn(-32768, 32767).toFloat()
+                    cnt += 4
+                    slot = (slot + 12) and HISTORY_MASK
+                }
+                writeIndex = slot
+                count = cnt
+                if (cnt == PCM_BLOCK_16K) {
+                    count = 0
+                    onBlock(blk)
+                }
+            } else {
+                val lo = bytes[b].toInt() and 0xFF
+                val hi = bytes[b + 1].toInt()
+                val sample = ((hi shl 8) or lo).toShort().toFloat()
+                b += 2
+                pushSample(sample, onBlock)
+            }
         }
     }
 
@@ -188,7 +401,9 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
     private var directCount = 0
     private var pcmShorts = ShortArray(2048)
     private val pcm = FloatArray(480 + PCM_BLOCK_16K)
-    private val melHistory = FloatArray(MEL_HISTORY_VALUES) { 1f }
+    // Amortized sliding mel ring (2x capacity shifts once every 26 blocks instead of copying 25 KB every 80 ms).
+    private val melHistory = FloatArray(MEL_HISTORY_VALUES * 2) { 1f }
+    private var melEnd = MEL_HISTORY_VALUES
     private val reusableFeatures = FloatArray(WAKE_CHANNELS)
     private val prevBlockMel = FloatArray(MEL_BLOCK_VALUES)
     private val floorReferenceMel = FloatArray(MEL_BLOCK_VALUES)
@@ -249,18 +464,25 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
             }
         }
 
-        fun runMelIntoRing(pcmValues: FloatArray, melRing: FloatArray) {
+        fun runMelIntoRing(pcmValues: FloatArray, melRing: FloatArray, writeOffset: Int): Int {
             buffer.rewind()
             buffer.put(pcmValues)
+            var endOffset = writeOffset
             session.run(feed).use { result ->
                 val bins = (result[0] as OnnxTensor).floatBuffer
                 val count = bins.remaining()
                 check(count == MEL_BLOCK_VALUES) { "Unexpected mel block size: $count" }
-                melRing.copyInto(melRing, 0, count)
-                for (i in melRing.size - count until melRing.size) {
-                    melRing[i] = bins.get() / 10f + 2f
+                if (endOffset + count > melRing.size) {
+                    melRing.copyInto(melRing, 0, endOffset - MEL_HISTORY_VALUES + count, endOffset)
+                    endOffset = MEL_HISTORY_VALUES - count
                 }
+                bins.get(melRing, endOffset, count)
+                for (i in endOffset until endOffset + count) {
+                    melRing[i] = melRing[i] / 10f + 2f
+                }
+                endOffset += count
             }
+            return endOffset
         }
 
         override fun close() {
@@ -290,7 +512,8 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
         resampler48k.reset()
         directCount = 0
         pcm.fill(0f)
-        melHistory.fill(1f)
+        melHistory.fill(1f, 0, MEL_HISTORY_VALUES)
+        melEnd = MEL_HISTORY_VALUES
         hasPrevBlockMel = false
         hasFloorReferenceMel = false
         noiseFloorPower = 0f
@@ -309,7 +532,7 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
     }
 
     private fun latestMelL1Diff(reference: FloatArray): Float {
-        val base = melHistory.size - MEL_BLOCK_VALUES
+        val base = melEnd - MEL_BLOCK_VALUES
         var sum = 0f
         for (i in 0 until MEL_BLOCK_VALUES) {
             val d = melHistory[base + i] - reference[i]
@@ -323,26 +546,39 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
         var ringPos = pcm16kRingWritePos
         val ring = pcm16kRing
         val ringCap = ring.size
-        for (sample in block) {
+        val len = block.size
+        val firstLen = minOf(len, ringCap - ringPos)
+        for (i in 0 until firstLen) {
+            val sample = block[i]
             power += sample * sample
-            ring[ringPos] = sample.roundToInt().coerceIn(-32768, 32767).toShort()
-            if (++ringPos == ringCap) ringPos = 0
+            ring[ringPos + i] = sample.roundToInt().coerceIn(-32768, 32767).toShort()
+        }
+        ringPos += firstLen
+        if (ringPos == ringCap) ringPos = 0
+        if (firstLen < len) {
+            var dst = ringPos
+            for (i in firstLen until len) {
+                val sample = block[i]
+                power += sample * sample
+                ring[dst++] = sample.roundToInt().coerceIn(-32768, 32767).toShort()
+            }
+            ringPos = dst
         }
         pcm16kRingWritePos = ringPos
         if (pcm16kRingFilled < ringCap) {
-            pcm16kRingFilled = (pcm16kRingFilled + block.size).coerceAtMost(ringCap)
+            pcm16kRingFilled = (pcm16kRingFilled + len).coerceAtMost(ringCap)
         }
-        val meanPower = power / block.size
+        val meanPower = power / len
 
-        pcm.copyInto(pcm, 0, block.size)
+        pcm.copyInto(pcm, 0, len)
         block.copyInto(pcm, 480)
-        spectrum.runMelIntoRing(pcm, melHistory)
+        melEnd = spectrum.runMelIntoRing(pcm, melHistory, melEnd)
         spectrumRunCount++
         return meanPower
     }
 
     private fun runEmbeddingForAgeBlocks(ageBlocks: Int, dest: FloatArray) {
-        val offset = MEL_HISTORY_VALUES - MEL_WINDOW_VALUES - (ageBlocks * MEL_BLOCK_VALUES)
+        val offset = melEnd - MEL_WINDOW_VALUES - (ageBlocks * MEL_BLOCK_VALUES)
         embedding.runIntoSlice(melHistory, offset, MEL_WINDOW_VALUES, dest)
         embeddingRunCount++
     }
@@ -350,8 +586,8 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
     private fun isStationaryQuietBlock(meanPower: Float): Boolean {
         val prevMelL1 = if (hasPrevBlockMel) latestMelL1Diff(prevBlockMel) else Float.MAX_VALUE
         val floorMelL1 = if (hasFloorReferenceMel) latestMelL1Diff(floorReferenceMel) else 0f
-        val melTailStart = melHistory.size - MEL_BLOCK_VALUES
-        melHistory.copyInto(prevBlockMel, 0, melTailStart, melHistory.size)
+        val melTailStart = melEnd - MEL_BLOCK_VALUES
+        melHistory.copyInto(prevBlockMel, 0, melTailStart, melEnd)
         hasPrevBlockMel = true
 
         val stationarySpectrum = prevMelL1 <= ADAPTIVE_MEL_L1_MAX
@@ -382,7 +618,7 @@ internal class SpeechFeatures(load: (String) -> ByteArray) : Closeable {
             meanPower <= noiseFloorPower * ADAPTIVE_POWER_RATIO
         if (stationarySpectrum && (stationaryEnergy || elevatedStationaryBlocks >= FLOOR_RELEVEL_HOLD_BLOCKS)) {
             if (!hasFloorReferenceMel) {
-                melHistory.copyInto(floorReferenceMel, 0, melTailStart, melHistory.size)
+                melHistory.copyInto(floorReferenceMel, 0, melTailStart, melEnd)
                 hasFloorReferenceMel = true
             } else {
                 val melAlpha = if (stationaryEnergy) FLOOR_MEL_ALPHA else FLOOR_RELEVEL_ALPHA

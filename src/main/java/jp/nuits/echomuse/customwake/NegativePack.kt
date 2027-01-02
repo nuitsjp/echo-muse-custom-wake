@@ -75,6 +75,27 @@ internal class NegativePack private constructor(
         return lut
     }
 
+    /** Reads one normalized 16-step window directly into [dst] (`WAKE_INPUTS`) using 768-byte affine params (L1D-resident). */
+    fun readNormalizedTrainWindowAffine(
+        trainClipIndex: Int,
+        stepOffset: Int,
+        normBias: FloatArray,
+        normScale: FloatArray,
+        dst: FloatArray,
+    ) {
+        val raw = rawBytes
+        var src = clipByteStarts[trainClipIndex] + stepOffset * WAKE_CHANNELS
+        var dstOff = 0
+        for (s in 0 until WAKE_STEPS) {
+            for (c in 0 until WAKE_CHANNELS) {
+                val q = (raw[src + c].toInt() and 0xFF).toFloat()
+                dst[dstOff + c] = normBias[c] + q * normScale[c]
+            }
+            src += WAKE_CHANNELS
+            dstOff += WAKE_CHANNELS
+        }
+    }
+
     /** Reads one normalized 16-step window directly into [dst] (`WAKE_INPUTS`) with zero allocation. */
     fun readNormalizedTrainWindow(trainClipIndex: Int, stepOffset: Int, lut: FloatArray, dst: FloatArray) {
         var src = clipByteStarts[trainClipIndex] + stepOffset * WAKE_CHANNELS
@@ -231,28 +252,62 @@ internal class NegativePack private constructor(
             var frames = 0L
 
             if (fastIntegerStats) {
-                val sumQ = LongArray(WAKE_CHANNELS)
-                val sumQ2 = LongArray(WAKE_CHANNELS)
-                for (i in 0 until trainCount) {
-                    val steps = stepCounts[i]
-                    var src = byteStarts[i]
-                    frames += steps
-                    for (s in 0 until steps) {
+                var totalTrainFrames = 0L
+                for (i in 0 until trainCount) totalTrainFrames += stepCounts[i]
+                frames = totalTrainFrames
+                val n = frames.toDouble()
+                var src = if (trainCount > 0) byteStarts[0] else 0
+                if (totalTrainFrames <= 32_768L) {
+                    // 32,768 * 255^2 = 2.130e9 < Int.MAX_VALUE: exact single-pass 32-bit int stats (half size, faster on ARMv7).
+                    val sumQ = IntArray(WAKE_CHANNELS)
+                    val sumQ2 = IntArray(WAKE_CHANNELS)
+                    val fCount = totalTrainFrames.toInt()
+                    for (s in 0 until fCount) {
                         for (c in 0 until WAKE_CHANNELS) {
-                            val q = bytes[src++].toLong() and 0xFFL
+                            val q = bytes[src++].toInt() and 0xFF
                             sumQ[c] += q
                             sumQ2[c] += q * q
                         }
                     }
-                }
-                val n = frames.toDouble()
-                for (c in 0 until WAKE_CHANNELS) {
-                    val offD = offset[c].toDouble()
-                    val scD = scale[c].toDouble()
-                    val sq = sumQ[c].toDouble()
-                    val sq2 = sumQ2[c].toDouble()
-                    sum[c] = n * offD + scD * sq
-                    sumSq[c] = n * offD * offD + 2.0 * offD * scD * sq + scD * scD * sq2
+                    for (c in 0 until WAKE_CHANNELS) {
+                        val offD = offset[c].toDouble()
+                        val scD = scale[c].toDouble()
+                        val sq = sumQ[c].toDouble()
+                        val sq2 = sumQ2[c].toDouble()
+                        sum[c] = n * offD + scD * sq
+                        sumSq[c] = n * offD * offD + 2.0 * offD * scD * sq + scD * scD * sq2
+                    }
+                } else {
+                    val sumQ = LongArray(WAKE_CHANNELS)
+                    val sumQ2 = LongArray(WAKE_CHANNELS)
+                    val blkQ = IntArray(WAKE_CHANNELS)
+                    val blkQ2 = IntArray(WAKE_CHANNELS)
+                    var remaining = totalTrainFrames
+                    while (remaining > 0L) {
+                        val chunkFrames = minOf(remaining, 16_384L).toInt()
+                        blkQ.fill(0)
+                        blkQ2.fill(0)
+                        for (s in 0 until chunkFrames) {
+                            for (c in 0 until WAKE_CHANNELS) {
+                                val q = bytes[src++].toInt() and 0xFF
+                                blkQ[c] += q
+                                blkQ2[c] += q * q
+                            }
+                        }
+                        for (c in 0 until WAKE_CHANNELS) {
+                            sumQ[c] += blkQ[c].toLong()
+                            sumQ2[c] += blkQ2[c].toLong()
+                        }
+                        remaining -= chunkFrames
+                    }
+                    for (c in 0 until WAKE_CHANNELS) {
+                        val offD = offset[c].toDouble()
+                        val scD = scale[c].toDouble()
+                        val sq = sumQ[c].toDouble()
+                        val sq2 = sumQ2[c].toDouble()
+                        sum[c] = n * offD + scD * sq
+                        sumSq[c] = n * offD * offD + 2.0 * offD * scD * sq + scD * scD * sq2
+                    }
                 }
             } else {
                 for (i in 0 until trainCount) {
