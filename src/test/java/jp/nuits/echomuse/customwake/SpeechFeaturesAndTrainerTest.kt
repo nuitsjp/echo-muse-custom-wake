@@ -68,11 +68,33 @@ class SpeechFeaturesAndTrainerTest {
             var count16 = 0
             for (pos in bytes16k.indices step 1280) {
                 val chunk = bytes16k.copyOfRange(pos, pos + 1280)
-                pipeline.feedPcm(chunk, 16_000, ByteArray(0)) { v, _ ->
+                pipeline.feedPcm(chunk, 16_000) { v, _ ->
                     assertArrayEquals(direct[count16++], v, 0.00001f)
                 }
             }
             assertEquals(25, count16)
+
+            // Direct 48kHz (single-stage 48->16 kHz decimation) matches across arbitrary odd chunk boundaries
+            val audio48k = ShortArray(48_000 * 2) { (8000 * sin(2 * PI * 620.0 * it / 48_000)).toInt().toShort() }
+            val bytes48k = ByteBuffer.allocate(audio48k.size * 2)
+                .order(ByteOrder.LITTLE_ENDIAN)
+                .apply { asShortBuffer().put(audio48k) }
+                .array()
+            pipeline.reset()
+            val ref48 = mutableListOf<FloatArray>()
+            pipeline.feed48k(audio48k, audio48k.size) { v, _ -> ref48.add(v) }
+            assertEquals(25, ref48.size)
+            pipeline.reset()
+            var count48 = 0
+            var pos48 = 0
+            while (pos48 < bytes48k.size) {
+                val end48 = minOf(bytes48k.size, pos48 + 774) // 387 odd samples per chunk
+                pipeline.feedPcm(bytes48k.copyOfRange(pos48, end48), 48_000) { v, _ ->
+                    assertArrayEquals(ref48[count48++], v, 0.00001f)
+                }
+                pos48 = end48
+            }
+            assertEquals(25, count48)
         }
 
         fun power(freq: Double): Double {
@@ -82,6 +104,15 @@ class SpeechFeaturesAndTrainerTest {
             return power
         }
         assertTrue(power(1000.0) > power(10_000.0) * 1000)
+
+        fun power48(freq: Double): Double {
+            val input = ShortArray(48_000) { (9000 * sin(2 * PI * it * freq / 48_000)).toInt().toShort() }
+            var power = 0.0
+            Downsample48k().feed(input, input.size) { frame -> power = frame.sumOf { it.toDouble() * it } }
+            return power
+        }
+        assertTrue(power48(1000.0) > power48(10_000.0) * 1000)
+        assertTrue(power48(1000.0) > power48(18_000.0) * 1000)
     }
 
     @Test fun waveformAugmenterProducesThreeDistinctFiniteOnnxFeatureVariants() {
@@ -265,7 +296,7 @@ class SpeechFeaturesAndTrainerTest {
                 coroutineScope {
                     val job = async { engine.recordUtterance(startedAtElapsedMs = 0L) }
                     while (!engine.isCaptureActive) delay(5)
-                    session.feedPcm(enrollBytes, 16_000, ByteArray(0))
+                    session.feedPcm(enrollBytes, 16_000)
                     job.await()
                 }
             } catch (_: UtteranceNotDetectedException) {
@@ -277,7 +308,7 @@ class SpeechFeaturesAndTrainerTest {
             val utt = coroutineScope {
                 val job = async { engine.recordUtteranceInternal(startedAtElapsedMs = 0L, requireSpeechVad = false) }
                 while (!engine.isCaptureActive) delay(5)
-                session.feedPcm(enrollBytes, 16_000, ByteArray(0))
+                session.feedPcm(enrollBytes, 16_000)
                 job.await()
             }
             assertTrue(engine.hasActiveAugmentExtractor)
@@ -295,7 +326,7 @@ class SpeechFeaturesAndTrainerTest {
             session.reset()
             extractor.resetRunCounters()
             // Feed 20 seconds (1,000 x 20 ms = 250 x 80 ms blocks) of stationary quiet room floor
-            repeat(1000) { session.feedPcm(silence20ms, 16_000, ByteArray(0)) }
+            repeat(1000) { session.feedPcm(silence20ms, 16_000) }
             assertEquals(250L, extractor.spectrumRunCount)
             assertTrue(
                 "Expected embeddingRunCount <= 45 during 250 silent blocks, got ${extractor.embeddingRunCount}",
@@ -312,16 +343,16 @@ class SpeechFeaturesAndTrainerTest {
 
             var skippedPeak = 0f
             for (pos in burstBytes.indices step 640) {
-                val r = session.feedPcm(burstBytes.copyOfRange(pos, pos + 640), 16_000, ByteArray(0))
+                val r = session.feedPcm(burstBytes.copyOfRange(pos, pos + 640), 16_000)
                 skippedPeak = maxOf(skippedPeak, r.peakScore)
             }
 
             extractor.silenceSkipGatePower = 0f
             session.reset()
-            repeat(1000) { session.feedPcm(silence20ms, 16_000, ByteArray(0)) }
+            repeat(1000) { session.feedPcm(silence20ms, 16_000) }
             var noSkipPeak = 0f
             for (pos in burstBytes.indices step 640) {
-                val r = session.feedPcm(burstBytes.copyOfRange(pos, pos + 640), 16_000, ByteArray(0))
+                val r = session.feedPcm(burstBytes.copyOfRange(pos, pos + 640), 16_000)
                 noSkipPeak = maxOf(noSkipPeak, r.peakScore)
             }
             assertTrue("Expected onset peak score diff < 1e-4, got ${abs(skippedPeak - noSkipPeak)}", abs(skippedPeak - noSkipPeak) < 1e-4f)
@@ -386,7 +417,7 @@ class SpeechFeaturesAndTrainerTest {
             session.selectModel(neverHighModel, 85)
             session.reset()
             for (pos in typing16kBytes.indices step 1280) {
-                val res = session.feedPcm(typing16kBytes.copyOfRange(pos, minOf(typing16kBytes.size, pos + 1280)), 16_000, ByteArray(0))
+                val res = session.feedPcm(typing16kBytes.copyOfRange(pos, minOf(typing16kBytes.size, pos + 1280)), 16_000)
                 assertFalse(res.detected)
             }
             assertEquals(0L, session.currentVadGateForTest()?.evaluationCount ?: 0L)
@@ -396,7 +427,7 @@ class SpeechFeaturesAndTrainerTest {
             session.reset()
             var maxRawDecision16k = 0f
             for (pos in typing16kBytes.indices step 1280) {
-                val res = session.feedPcm(typing16kBytes.copyOfRange(pos, minOf(typing16kBytes.size, pos + 1280)), 16_000, ByteArray(0))
+                val res = session.feedPcm(typing16kBytes.copyOfRange(pos, minOf(typing16kBytes.size, pos + 1280)), 16_000)
                 maxRawDecision16k = maxOf(maxRawDecision16k, res.decisionScore)
                 assertFalse("Expected 16 kHz keystrokes with >0.98 classifier score to be blocked by VAD", res.detected)
             }
@@ -404,7 +435,7 @@ class SpeechFeaturesAndTrainerTest {
             val vadRuns16k = session.currentVadGateForTest()?.evaluationCount ?: 0L
             assertTrue("Expected lazy VAD to run with cooldown (< 15 checks over 30 blocks), got $vadRuns16k", vadRuns16k in 1L..15L)
 
-            // 3. Same guarantee on 24 kHz resampled path AND active Live Test mode
+            // 3. Same guarantee on 24 kHz and 48 kHz resampled paths AND active Live Test mode
             val typing24k = buildTypingPcm(24_000)
             val typing24kBytes = ByteBuffer.allocate(typing24k.size * 2).order(ByteOrder.LITTLE_ENDIAN)
                 .apply { asShortBuffer().put(typing24k) }.array()
@@ -412,15 +443,30 @@ class SpeechFeaturesAndTrainerTest {
             session.reset()
             for (pos in typing24kBytes.indices step 1920) {
                 val res = session.feedPcm(
-                    nativePcm = typing24kBytes.copyOfRange(pos, minOf(typing24kBytes.size, pos + 1920)),
-                    nativeSampleRate = 24_000,
-                    pcm24k = typing24kBytes.copyOfRange(pos, minOf(typing24kBytes.size, pos + 1920)),
+                    pcmLe = typing24kBytes.copyOfRange(pos, minOf(typing24kBytes.size, pos + 1920)),
+                    sampleRateHz = 24_000,
                     nowElapsedMs = (pos / 48) + 2_000L,
                 )
                 assertFalse("Expected 24 kHz live-test keystrokes to be blocked by VAD", res.detected)
             }
+            val typing48k = buildTypingPcm(48_000)
+            val typing48kBytes = ByteBuffer.allocate(typing48k.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+                .apply { asShortBuffer().put(typing48k) }.array()
+            session.reset()
+            for (pos in typing48kBytes.indices step 3840) {
+                val res = session.feedPcm(
+                    pcmLe = typing48kBytes.copyOfRange(pos, minOf(typing48kBytes.size, pos + 3840)),
+                    sampleRateHz = 48_000,
+                    nowElapsedMs = (pos / 96) + 5_000L,
+                )
+                assertFalse("Expected 48 kHz live-test keystrokes to be blocked by VAD", res.detected)
+            }
             assertEquals(null, engine.liveTestHit.value)
             engine.stopLiveTest()
+
+            // Invalid sample rate or odd byte length is rejected explicitly even without an active model
+            assertTrue(runCatching { session.feedPcm(ByteArray(16), 32_000) }.exceptionOrNull() is IllegalArgumentException)
+            assertTrue(runCatching { session.feedPcm(ByteArray(15), 16_000) }.exceptionOrNull() is IllegalArgumentException)
 
             // 4. Clearing standby model after live test / capture closes extractor & VAD even when currentModel was already null
             session.selectModel(null, 80)
@@ -430,9 +476,8 @@ class SpeechFeaturesAndTrainerTest {
             // Re-open extractor/VAD on live test without ever setting a standby model, then release on idle
             engine.startLiveTest(alwaysHighModel, 98)
             session.feedPcm(
-                nativePcm = typing24kBytes.copyOfRange(0, 1920 * 10),
-                nativeSampleRate = 24_000,
-                pcm24k = typing24kBytes.copyOfRange(0, 1920 * 10),
+                pcmLe = typing24kBytes.copyOfRange(0, 1920 * 10),
+                sampleRateHz = 24_000,
                 nowElapsedMs = 10_000L,
             )
             assertTrue(session.currentExtractorForTest() != null)
@@ -517,7 +562,7 @@ class SpeechFeaturesAndTrainerTest {
             var nowMs = 5_000L
             var hitSeen = false
             for (i in 0 until 24) {
-                val res = session.feedPcm(loudBytes, 16_000, ByteArray(0), nowElapsedMs = nowMs)
+                val res = session.feedPcm(loudBytes, 16_000, nowElapsedMs = nowMs)
                 nowMs += 80L
                 if (res.detected) {
                     hitSeen = true
@@ -530,7 +575,7 @@ class SpeechFeaturesAndTrainerTest {
             // Simulate chime playback suppression (~400 ms = 5 blocks) right after hit.
             session.setSuppressed(true)
             repeat(5) {
-                val res = session.feedPcm(quietBytes, 16_000, ByteArray(0), nowElapsedMs = nowMs)
+                val res = session.feedPcm(quietBytes, 16_000, nowElapsedMs = nowMs)
                 nowMs += 80L
                 assertFalse(res.detected)
                 assertEquals(0f, res.decisionScore, 1e-6f)
@@ -540,7 +585,7 @@ class SpeechFeaturesAndTrainerTest {
             // advancing the sliding window in real time guarantees no frozen pre-chime peak ever re-appears.
             session.setSuppressed(false)
             repeat(20) {
-                val res = session.feedPcm(quietBytes, 16_000, ByteArray(0), nowElapsedMs = nowMs)
+                val res = session.feedPcm(quietBytes, 16_000, nowElapsedMs = nowMs)
                 nowMs += 80L
                 assertFalse("Expected no ghost hit after suppression release at step $it", res.detected)
                 assertTrue(
@@ -575,7 +620,7 @@ class SpeechFeaturesAndTrainerTest {
             session.reset()
             extractor.resetRunCounters()
             for (pos in floorBytes.indices step 1280) {
-                session.feedPcm(floorBytes.copyOfRange(pos, pos + 1280), 16_000, ByteArray(0))
+                session.feedPcm(floorBytes.copyOfRange(pos, pos + 1280), 16_000)
             }
             assertEquals(250L, extractor.spectrumRunCount)
             assertTrue(
@@ -595,18 +640,18 @@ class SpeechFeaturesAndTrainerTest {
 
             var skippedPeak = 0f
             for (pos in burstBytes.indices step 1280) {
-                val r = session.feedPcm(burstBytes.copyOfRange(pos, pos + 1280), 16_000, ByteArray(0))
+                val r = session.feedPcm(burstBytes.copyOfRange(pos, pos + 1280), 16_000)
                 skippedPeak = maxOf(skippedPeak, r.peakScore)
             }
 
             extractor.silenceSkipGatePower = 0f
             session.reset()
             for (pos in floorBytes.indices step 1280) {
-                session.feedPcm(floorBytes.copyOfRange(pos, pos + 1280), 16_000, ByteArray(0))
+                session.feedPcm(floorBytes.copyOfRange(pos, pos + 1280), 16_000)
             }
             var noSkipPeak = 0f
             for (pos in burstBytes.indices step 1280) {
-                val r = session.feedPcm(burstBytes.copyOfRange(pos, pos + 1280), 16_000, ByteArray(0))
+                val r = session.feedPcm(burstBytes.copyOfRange(pos, pos + 1280), 16_000)
                 noSkipPeak = maxOf(noSkipPeak, r.peakScore)
             }
             assertTrue(
@@ -627,7 +672,7 @@ class SpeechFeaturesAndTrainerTest {
             val nonStatBytes = ByteBuffer.allocate(nonStationary.size * 2).order(ByteOrder.LITTLE_ENDIAN)
                 .apply { asShortBuffer().put(nonStationary) }.array()
             for (pos in nonStatBytes.indices step 1280) {
-                session.feedPcm(nonStatBytes.copyOfRange(pos, pos + 1280), 16_000, ByteArray(0))
+                session.feedPcm(nonStatBytes.copyOfRange(pos, pos + 1280), 16_000)
             }
             assertTrue(
                 "Expected non-stationary audio to run embedding without skipping (>=35/40), got ${extractor.embeddingRunCount}",
@@ -649,7 +694,7 @@ class SpeechFeaturesAndTrainerTest {
             val clickedFloorBytes = ByteBuffer.allocate(clickedFloor.size * 2).order(ByteOrder.LITTLE_ENDIAN)
                 .apply { asShortBuffer().put(clickedFloor) }.array()
             for (pos in clickedFloorBytes.indices step 1280) {
-                session.feedPcm(clickedFloorBytes.copyOfRange(pos, pos + 1280), 16_000, ByteArray(0))
+                session.feedPcm(clickedFloorBytes.copyOfRange(pos, pos + 1280), 16_000)
             }
             assertTrue(
                 "Expected isolated single-block clicks not to wake 0 Hz standby (<=30/250 runs), got ${extractor.embeddingRunCount}",
@@ -657,16 +702,16 @@ class SpeechFeaturesAndTrainerTest {
             )
             var afterClickPeak = 0f
             for (pos in burstBytes.indices step 1280) {
-                afterClickPeak = maxOf(afterClickPeak, session.feedPcm(burstBytes.copyOfRange(pos, pos + 1280), 16_000, ByteArray(0)).peakScore)
+                afterClickPeak = maxOf(afterClickPeak, session.feedPcm(burstBytes.copyOfRange(pos, pos + 1280), 16_000).peakScore)
             }
             extractor.silenceSkipGatePower = 0f
             session.reset()
             for (pos in clickedFloorBytes.indices step 1280) {
-                session.feedPcm(clickedFloorBytes.copyOfRange(pos, pos + 1280), 16_000, ByteArray(0))
+                session.feedPcm(clickedFloorBytes.copyOfRange(pos, pos + 1280), 16_000)
             }
             var refAfterClickPeak = 0f
             for (pos in burstBytes.indices step 1280) {
-                refAfterClickPeak = maxOf(refAfterClickPeak, session.feedPcm(burstBytes.copyOfRange(pos, pos + 1280), 16_000, ByteArray(0)).peakScore)
+                refAfterClickPeak = maxOf(refAfterClickPeak, session.feedPcm(burstBytes.copyOfRange(pos, pos + 1280), 16_000).peakScore)
             }
             assertEquals(refAfterClickPeak, afterClickPeak, 1e-6f)
 
@@ -682,7 +727,7 @@ class SpeechFeaturesAndTrainerTest {
             val rampBytes = ByteBuffer.allocate(rampPcm.size * 2).order(ByteOrder.LITTLE_ENDIAN)
                 .apply { asShortBuffer().put(rampPcm) }.array()
             for (pos in rampBytes.indices step 1280) {
-                session.feedPcm(rampBytes.copyOfRange(pos, pos + 1280), 16_000, ByteArray(0))
+                session.feedPcm(rampBytes.copyOfRange(pos, pos + 1280), 16_000)
             }
             assertTrue(
                 "Expected autoGain boot ramp-up to re-level and enter 0 Hz standby (<=55/200 runs), got ${extractor.embeddingRunCount}",
